@@ -2039,7 +2039,13 @@ static void __call_rcu_nocb_wake(struct rcu_data *rdp, bool was_alldone,
 	return;
 }
 
-/* Wake up the no-CBs GP kthread to flush ->nocb_bypass. */
+/*
+ * Wake up the no-CBs GP kthread to flush ->nocb_bypass.
+ * Adapted from upstream e75bcd48e2c4 (Frederic Weisbecker): wake the GP
+ * kthread directly so urgent non-lazy sibling bypass callbacks are never
+ * deferred for LAZY_FLUSH_JIFFIES (10s) when the group leader holds only
+ * lazy callbacks.
+ */
 static void do_nocb_bypass_wakeup_timer(struct timer_list *t)
 {
 	unsigned long flags;
@@ -2048,7 +2054,7 @@ static void do_nocb_bypass_wakeup_timer(struct timer_list *t)
 	trace_rcu_nocb_wake(rcu_state.name, rdp->cpu, TPS("Timer"));
 	rcu_nocb_lock_irqsave(rdp, flags);
 	smp_mb__after_spinlock(); /* Timer expire before wakeup. */
-	__call_rcu_nocb_wake(rdp, true, flags);
+	wake_nocb_gp(rdp, false, flags);
 }
 
 /*
