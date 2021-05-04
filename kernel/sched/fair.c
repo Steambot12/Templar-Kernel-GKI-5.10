@@ -8334,6 +8334,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					/* Always use prev_cpu as a candidate. */
 					prev_spare_cap = spare_cap;
 					prev_delta = compute_energy(p, prev_cpu, pd);
+					/* Upstream 619e090c8e40 (Pierre Gondois): guard negative delta */
+					if (prev_delta < base_energy_pd)
+						goto unlock_prev;
 					prev_delta -= base_energy_pd;
 					best_delta = min(best_delta, prev_delta);
 				} else if ((long)spare_cap > max_spare_cap) {
@@ -8467,6 +8470,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		if (!latency_sensitive && max_spare_cap_cpu >= 0 &&
 		    max_spare_cap > prev_spare_cap) {
 			cur_delta = compute_energy(p, max_spare_cap_cpu, pd);
+			/* Upstream 619e090c8e40 (Pierre Gondois): guard negative delta */
+			if (cur_delta < base_energy_pd)
+				goto unlock_prev;
 			cur_delta -= base_energy_pd;
 			if (cur_delta < best_delta) {
 				best_delta = cur_delta;
@@ -8504,6 +8510,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		if ((prev_delta - best_delta) > margin)
 			return best_energy_cpu;
 	}
+
+	return prev_cpu;
+
+unlock_prev:
+	rcu_read_unlock();
 
 	return prev_cpu;
 
