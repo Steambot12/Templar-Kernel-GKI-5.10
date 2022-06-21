@@ -8173,7 +8173,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
 	unsigned long max_spare_cap_ls = 0, max_spare_cap_ls_cap = 0;
 	unsigned long target_cap, min_pd_cap = 0, p_util;
-	unsigned long cpu_cap, util, base_energy = 0;
+	unsigned long cpu_cap, util;
 	bool boosted, active_boosted_ls = false, prefer_prime_ls = false, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
 	int cpu, best_energy_cpu = prev_cpu;
@@ -8286,10 +8286,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		int max_spare_cap_cpu = -1;
 
 		/* Compute the 'base' energy of the pd, without @p */
-		if (!latency_sensitive) {
+		if (!latency_sensitive)
 			base_energy_pd = compute_energy(p, -1, pd);
-			base_energy += base_energy_pd;
-		}
 
 		for_each_cpu_and(cpu, perf_domain_span(pd), sched_domain_span(sd)) {
 			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
@@ -8489,27 +8487,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	}
 
 	/*
-	 * Pick the best CPU if prev_cpu cannot be used, or if it saves at
-	 * least the required energy margin.
-	 *
-	 * BACKPORT (Linux 6.12 dynamic energy margin):
-	 * Scale the migration threshold by task utilization so lightweight
-	 * tasks (UI events, touch, background threads) do not oscillate between
-	 * CPU clusters over tiny marginal energy deltas.
+	 * Upstream b812fc9768e0 (Vincent Donnefort): remove the energy margin
+	 * in feec() so light tasks can migrate back down from Big/Prime to
+	 * LITTLE instead of being trapped by a total-SoC energy threshold.
 	 */
-	if (prev_delta == ULONG_MAX)
+	if (best_delta < prev_delta)
 		return best_energy_cpu;
-
-	{
-		unsigned long margin = (prev_delta + base_energy) >> 4;
-		unsigned long task_util = task_util_est(p);
-
-		if (task_util < 128)
-			margin += (margin >> 1); /* +50% margin for small tasks to prevent thrashing */
-
-		if ((prev_delta - best_delta) > margin)
-			return best_energy_cpu;
-	}
 
 	return prev_cpu;
 
