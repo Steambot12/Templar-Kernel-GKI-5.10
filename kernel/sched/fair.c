@@ -5057,10 +5057,11 @@ static inline int util_fits_cpu(unsigned long util,
 	if (capacity_orig) {
 		capacity_orig_thermal = capacity_orig;
 	} else {
-		unsigned long th_pressure = arch_scale_thermal_pressure(cpu);
+		unsigned long th_pressure = thermal_load_avg(cpu_rq(cpu));
 
 		capacity_orig = capacity_orig_of(cpu);
-		capacity_orig_thermal = (capacity_orig > th_pressure) ? (capacity_orig - th_pressure) : 1;
+		capacity_orig_thermal = (capacity_orig > th_pressure) ?
+					(capacity_orig - th_pressure) : 1;
 	}
 
 	/*
@@ -5135,9 +5136,19 @@ static inline int util_fits_cpu(unsigned long util,
 	 * just need to consider an extra check for case (c) after ensuring we
 	 * handle the case uclamp_min > uclamp_max.
 	 */
+	/*
+	 * Upstream 48d5e9daa8b7 / aa69c36f31aa (Qais Yousef):
+	 * Return 3-state fitness: 1 = fits, 0 = capacity mismatch,
+	 * -1 = thermal-pressure-only mismatch on uclamp_min.
+	 */
 	uclamp_min = min(uclamp_min, uclamp_max);
-	if (util < uclamp_min && capacity_orig != SCHED_CAPACITY_SCALE)
-		fits = fits && (uclamp_min <= capacity_orig_thermal);
+	if (fits && (util < uclamp_min) && (capacity_orig != SCHED_CAPACITY_SCALE)) {
+		if (uclamp_min <= capacity_orig_thermal)
+			return 1;
+		if (uclamp_min <= capacity_orig)
+			return -1;
+		return 0;
+	}
 
 	return fits;
 }
@@ -5148,7 +5159,7 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
 	unsigned long uclamp_max = uclamp_eff_value(p, UCLAMP_MAX);
 	unsigned long util = task_util_est(p);
 
-	return util_fits_cpu(util, uclamp_min, uclamp_max, cpu);
+	return util_fits_cpu(util, uclamp_min, uclamp_max, cpu) > 0;
 }
 
 static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
@@ -8176,7 +8187,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long cpu_cap, util;
 	bool boosted, active_boosted_ls = false, prefer_prime_ls = false, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
-	int cpu, best_energy_cpu = prev_cpu;
+	int cpu, best_energy_cpu = prev_cpu, best_thermal_cpu = -1;
+	unsigned long best_thermal_cap = 0;
 	struct cpuidle_state *idle;
 	struct sched_domain *sd;
 	struct perf_domain *pd;
@@ -8281,9 +8293,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		unsigned long cur_delta, spare_cap;
 		long prev_spare_cap = -1, max_spare_cap = -1;
 		unsigned long rq_util_min, rq_util_max;
-		unsigned long util_min, util_max;
+		unsigned long util_min = 0, util_max = SCHED_CAPACITY_SCALE;
 		unsigned long base_energy_pd = 0;
-		int max_spare_cap_cpu = -1;
+		int max_spare_cap_cpu = -1, fits;
 
 		/* Compute the 'base' energy of the pd, without @p */
 		if (!latency_sensitive)
@@ -8324,8 +8336,24 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					util_max = max(rq_util_max, p_util_max);
 				}
 			}
-			if (!util_fits_cpu(util, util_min, util_max, cpu))
+			fits = util_fits_cpu(util, util_min, util_max, cpu);
+			if (!fits)
 				continue;
+			if (fits < 0) {
+				/*
+				 * Thermal-pressure-only mismatch: track highest
+				 * actual-capacity fallback CPU so >40C throttling
+				 * never traps tasks on a saturated LITTLE core or
+				 * overheating Prime core.
+				 */
+				if (cpu_cap > best_thermal_cap ||
+				    (cpu_cap == best_thermal_cap &&
+				     available_idle_cpu(cpu))) {
+					best_thermal_cap = cpu_cap;
+					best_thermal_cpu = cpu;
+				}
+				continue;
+			}
 
 			if (!latency_sensitive) {
 				if (cpu == prev_cpu) {
@@ -8483,7 +8511,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	if (latency_sensitive) {
 		if (best_idle_cpu >= 0)
 			return best_idle_cpu;
-		return max_spare_cap_cpu_ls >= 0 ? max_spare_cap_cpu_ls : prev_cpu;
+		if (max_spare_cap_cpu_ls >= 0)
+			return max_spare_cap_cpu_ls;
+		return best_thermal_cpu >= 0 ? best_thermal_cpu : prev_cpu;
 	}
 
 	/*
@@ -8493,6 +8523,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	 */
 	if (best_delta < prev_delta)
 		return best_energy_cpu;
+	if (prev_delta == ULONG_MAX && best_thermal_cpu >= 0)
+		return best_thermal_cpu;
 
 	return prev_cpu;
 
