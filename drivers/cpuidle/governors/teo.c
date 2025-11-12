@@ -135,6 +135,16 @@ void teo_cpu_set_util_threshold(int cpu, unsigned long util)
 }
 EXPORT_SYMBOL_GPL(teo_cpu_set_util_threshold);
 
+static void teo_decay(unsigned int *metric)
+{
+	unsigned int delta = *metric >> DECAY_SHIFT;
+
+	if (delta)
+		*metric -= delta;
+	else
+		*metric = 0;
+}
+
 /**
  * teo_update - Update CPU data after wakeup.
  * @drv: cpuidle driver containing state data.
@@ -181,9 +191,7 @@ static void teo_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 	 * states matching the sleep length and the measured idle duration.
 	 */
 	for (i = 0; i < drv->state_count; i++) {
-		unsigned int early_hits = cpu_data->states[i].early_hits;
-
-		cpu_data->states[i].early_hits -= early_hits >> DECAY_SHIFT;
+		teo_decay(&cpu_data->states[i].early_hits);
 
 		if (drv->states[i].target_residency_ns <= cpu_data->sleep_length_ns) {
 			idx_timer = i;
@@ -201,22 +209,16 @@ static void teo_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 	 * matches the measured idle duration.
 	 */
 	if (idx_timer >= 0) {
-		unsigned int hits = cpu_data->states[idx_timer].hits;
-		unsigned int misses = cpu_data->states[idx_timer].misses;
-
-		hits -= hits >> DECAY_SHIFT;
-		misses -= misses >> DECAY_SHIFT;
+		teo_decay(&cpu_data->states[idx_timer].hits);
+		teo_decay(&cpu_data->states[idx_timer].misses);
 
 		if (idx_timer > idx_hit) {
-			misses += PULSE;
+			cpu_data->states[idx_timer].misses += PULSE;
 			if (idx_hit >= 0)
 				cpu_data->states[idx_hit].early_hits += PULSE;
 		} else {
-			hits += PULSE;
+			cpu_data->states[idx_timer].hits += PULSE;
 		}
-
-		cpu_data->states[idx_timer].misses = misses;
-		cpu_data->states[idx_timer].hits = hits;
 	}
 
 	/*
