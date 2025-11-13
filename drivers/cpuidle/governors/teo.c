@@ -431,15 +431,15 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 			u64 avg_ns = div64_u64(sum, count);
 
 			/*
-			 * Avoid spending too much time in an idle state that
-			 * would be too shallow.
+			 * Drop misguided teo_time_ok() guard when avg_ns is
+			 * shorter than the candidate state's target residency
+			 * (adapted from upstream a03b2011808a by Rafael J. Wysocki).
 			 */
-			if (teo_time_ok(avg_ns)) {
+			if (teo_time_ok(avg_ns))
 				duration_ns = avg_ns;
-				if (drv->states[idx].target_residency_ns > avg_ns)
-					idx = teo_find_shallower_state(drv, dev,
-								       idx, avg_ns);
-			}
+			if (drv->states[idx].target_residency_ns > duration_ns)
+				idx = teo_find_shallower_state(drv, dev, idx,
+							       duration_ns);
 		}
 	}
 
