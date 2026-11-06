@@ -549,7 +549,6 @@ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 
 	target_freq = clamp_val(target_freq, policy->min, policy->max);
 	trace_android_vh_cpufreq_resolve_freq(policy, target_freq, old_target_freq);
-	policy->cached_target_freq = target_freq;
 
 	if (cpufreq_driver->target_index) {
 		unsigned int idx;
@@ -557,8 +556,11 @@ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 		idx = cpufreq_frequency_table_target(policy, target_freq,
 						     CPUFREQ_RELATION_L);
 		policy->cached_resolved_idx = idx;
-		return policy->freq_table[idx].frequency;
+		policy->cached_target_freq = policy->freq_table[idx].frequency;
+		return policy->cached_target_freq;
 	}
+
+	policy->cached_target_freq = target_freq;
 
 	if (cpufreq_driver->resolve_freq)
 		return cpufreq_driver->resolve_freq(policy, target_freq);
