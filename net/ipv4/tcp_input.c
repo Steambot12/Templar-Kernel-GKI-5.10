@@ -699,7 +699,8 @@ static inline void tcp_rcv_rtt_measure_ts(struct sock *sk,
 		u32 delta = tcp_time_stamp(tp) - tp->rx_opt.rcv_tsecr;
 		u32 delta_us;
 
-		if (likely(delta < INT_MAX / (USEC_PER_SEC / TCP_TS_HZ))) {
+		/* A sample from TSecr above TCP_RTT_MAX_US is bogus, not large. */
+		if (likely(delta <= TCP_RTT_MAX_US / (USEC_PER_SEC / TCP_TS_HZ))) {
 			if (!delta)
 				delta = 1;
 			delta_us = delta * (USEC_PER_SEC / TCP_TS_HZ);
@@ -3154,7 +3155,8 @@ static bool tcp_ack_update_rtt(struct sock *sk, const int flag,
 	    flag & FLAG_ACKED) {
 		u32 delta = tcp_time_stamp(tp) - tp->rx_opt.rcv_tsecr;
 
-		if (likely(delta < INT_MAX / (USEC_PER_SEC / TCP_TS_HZ))) {
+		/* A sample from TSecr above TCP_RTT_MAX_US is bogus, not large. */
+		if (likely(delta <= TCP_RTT_MAX_US / (USEC_PER_SEC / TCP_TS_HZ))) {
 			if (!delta)
 				delta = 1;
 			seq_rtt_us = delta * (USEC_PER_SEC / TCP_TS_HZ);
