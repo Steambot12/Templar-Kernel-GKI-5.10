@@ -79,6 +79,18 @@ static void sugov_update_rate_limit_us(struct sugov_policy *sg_policy)
 		(s64)sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
 }
 
+static void sugov_update_rate_limit_us_sync(struct sugov_policy *sg_policy)
+{
+	/*
+	 * Serialize with rate_limit_us_store() to prevent this path from using
+	 * a stale rate limit tunable value to set the limit for the given
+	 * policy.
+	 */
+	guard(mutex)(&sg_policy->tunables->attr_set.update_lock);
+
+	sugov_update_rate_limit_us(sg_policy);
+}
+
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 {
 	s64 delta_ns;
@@ -465,10 +477,10 @@ static inline bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu) { return false; }
 #endif /* CONFIG_NO_HZ_COMMON */
 
 /*
- * Make sugov_should_update_freq() ignore the rate limit when DL
- * has increased the utilization.
+ * Trigger an immediate frequency re-evaluation when deadline bandwidth changes.
  */
-static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu, struct sugov_policy *sg_policy)
+static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu,
+					struct sugov_policy *sg_policy)
 {
 	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
 		WRITE_ONCE(sg_policy->limits_changed, true);
@@ -865,7 +877,7 @@ static int sugov_start(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
 
-	sugov_update_rate_limit_us(sg_policy);
+	sugov_update_rate_limit_us_sync(sg_policy);
 	sg_policy->last_freq_update_time	= 0;
 	sg_policy->next_freq			= 0;
 	sg_policy->work_in_progress		= false;
@@ -984,9 +996,11 @@ cpufreq_governor_init(schedutil_gov);
  * the RT-runnable shortcut is dropped. See the comment in the body. Every
  * other term, and the order they are applied in, matches.
  *
- * The 25% margin stays here because Vorpal maps util->freq itself (fmax *
- * util / cap) rather than through map_util_freq(), which is where that
- * margin normally lives.
+ * No DVFS headroom margin: Vorpal applies its own cluster-specific headroom
+ * in rfx_apply_headroom() after the util->freq mapping (fmax * util / cap).
+ * A fixed +25% here inflated every frequency target by one quarter and
+ * kept idle clusters above fmin (the 20%/hr active drain), so the raw
+ * util is handed over unmodified.
  */
 void rfx_get_util_gki510(int cpu, unsigned long boost,
 			 unsigned long *out_util, unsigned long *out_bw_min)
@@ -1010,7 +1024,10 @@ void rfx_get_util_gki510(int cpu, unsigned long boost,
 		util = max_cap;
 		goto boosted;
 	}
-	util = uclamp_rq_util_with(rq, cpu_util_cfs(rq) + cpu_util_rt(rq), NULL);
+	if (rq->cfs.h_nr_running || rq->rt.rt_nr_running)
+		util = uclamp_rq_util_with(rq, cpu_util_cfs(rq) + cpu_util_rt(rq), NULL);
+	else
+		util = cpu_util_cfs(rq) + cpu_util_rt(rq);
 	dl_util = cpu_util_dl(rq);
 	/* Real saturation: no idle time left, fmax is correct here. */
 	if (util + dl_util >= max_cap) {
@@ -1024,9 +1041,6 @@ void rfx_get_util_gki510(int cpu, unsigned long boost,
 boosted:
 	if (boost > util)
 		util = boost;
-
-	/* 25% DVFS headroom — equivalent to map_util_perf() in newer kernels */
-	util = util + (util >> 2);
 
 	*out_util = min(util, max_cap);
 }
@@ -1065,3 +1079,13 @@ int rfx_setattr_sugov_gki510(struct task_struct *t)
 	return sched_setattr_nocheck(t, &attr);
 }
 EXPORT_SYMBOL_GPL(rfx_setattr_sugov_gki510);
+
+/**
+ * sched_cpu_util - Return current CPU utilization metric.
+ * @cpu: Target CPU.
+ */
+unsigned long sched_cpu_util(int cpu)
+{
+	return cpu_util_cfs(cpu_rq(cpu));
+}
+EXPORT_SYMBOL_GPL(sched_cpu_util);

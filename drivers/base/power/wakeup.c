@@ -35,8 +35,8 @@ suspend_state_t pm_suspend_target_state;
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
 #include "boeffla_wl_blocker.h"
 
-char list_wl_search[LENGTH_LIST_WL_SEARCH] = {0};
-bool wl_blocker_active = false;
+char list_wl_search[LENGTH_LIST_WL_SEARCH] = ";" LIST_WL_DEFAULT ";;";
+bool wl_blocker_active = true;
 bool wl_blocker_debug = false;
 
 static void wakeup_source_deactivate(struct wakeup_source *ws);
@@ -640,6 +640,10 @@ static bool wl_blocker_listed(struct wakeup_source *ws)
 	length = strlen(ws->name);
 	if (length < 1 || (size_t)length + 3 > sizeof(needle))
 		return false;	/* over-long name: fail safe, do not block */
+
+	/* Suppress Qualcomm QUP UART Bluetooth idle poll locks across all SoC addresses */
+	if (strstr(ws->name, ".qcom,qup_uart") != NULL)
+		return true;
 
 	scnprintf(needle, sizeof(needle), ";%s;", ws->name);
 

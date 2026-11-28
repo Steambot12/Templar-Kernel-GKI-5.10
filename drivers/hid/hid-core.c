@@ -1354,8 +1354,8 @@ static u32 s32ton(__s32 value, unsigned n)
 	if (!value || !n)
 		return 0;
 
-	if (n > 32)
-		n = 32;
+	if (n >= 32)
+		return (u32) value;
 
 	a = value >> (n - 1);
 	if (a && a != -1)
@@ -1874,13 +1874,35 @@ EXPORT_SYMBOL_GPL(hid_report_raw_event);
  * @interrupt: distinguish between interrupt and control transfers
  *
  * This is data entry for lower layers.
+ * Legacy, please use hid_safe_input_report() instead.
  */
 int hid_input_report(struct hid_device *hid, int type, u8 *data, u32 size, int interrupt)
+{
+	return hid_safe_input_report(hid, type, data, size, size, interrupt);
+}
+EXPORT_SYMBOL_GPL(hid_input_report);
+
+/**
+ * hid_safe_input_report - report data from lower layer (usb, bt...)
+ *
+ * @hid: hid device
+ * @type: HID report type (HID_*_REPORT)
+ * @data: report contents
+ * @bufsize: allocated size of the data buffer
+ * @size: useful size of data parameter
+ * @interrupt: distinguish between interrupt and control transfers
+ *
+ * This is data entry for lower layers.
+ * Please use this function instead of the non safe version because we provide
+ * here the size of the buffer, allowing hid-core to make smarter decisions
+ * regarding the incoming buffer.
+ */
+int hid_safe_input_report(struct hid_device *hid, int type, u8 *data,
+			  size_t bufsize, u32 size, int interrupt)
 {
 	struct hid_report_enum *report_enum;
 	struct hid_driver *hdrv;
 	struct hid_report *report;
-	size_t bufsize = size;
 	int ret = 0;
 
 	if (!hid)
@@ -1925,7 +1947,7 @@ unlock:
 	up(&hid->driver_input_lock);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(hid_input_report);
+EXPORT_SYMBOL_GPL(hid_safe_input_report);
 
 bool hid_match_one_id(const struct hid_device *hdev,
 		      const struct hid_device_id *id)
@@ -2317,73 +2339,66 @@ bool hid_compare_device_paths(struct hid_device *hdev_a,
 }
 EXPORT_SYMBOL_GPL(hid_compare_device_paths);
 
-static bool hid_check_device_match(struct hid_device *hdev,
-				   struct hid_driver *hdrv,
-				   const struct hid_device_id **id)
-{
-	*id = hid_match_device(hdev, hdrv);
-	if (!*id)
-		return false;
-
-	if (hdrv->match)
-		return hdrv->match(hdev, hid_ignore_special_drivers);
-
-	/*
-	 * hid-generic implements .match(), so we must be dealing with a
-	 * different HID driver here, and can simply check if
-	 * hid_ignore_special_drivers is set or not.
-	 */
-	return !hid_ignore_special_drivers;
-}
-
-static int __hid_device_probe(struct hid_device *hdev, struct hid_driver *hdrv)
-{
-	const struct hid_device_id *id;
-	int ret;
-
-	if (!hid_check_device_match(hdev, hdrv, &id))
-		return -ENODEV;
-
-	/* reset the quirks that has been previously set */
-	hdev->quirks = hid_lookup_quirk(hdev);
-	hdev->driver = hdrv;
-
-	if (hdrv->probe) {
-		ret = hdrv->probe(hdev, id);
-	} else { /* default probe */
-		ret = hid_open_report(hdev);
-		if (!ret)
-			ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
-	}
-
-	if (ret) {
-		if (hdev->io_started)
-			hid_device_io_stop(hdev);
-		hid_close_report(hdev);
-		hdev->driver = NULL;
-	}
-
-	return ret;
-}
-
 static int hid_device_probe(struct device *dev)
 {
-	struct hid_device *hdev = to_hid_device(dev);
 	struct hid_driver *hdrv = to_hid_driver(dev->driver);
+	struct hid_device *hdev = to_hid_device(dev);
+	const struct hid_device_id *id;
 	int ret = 0;
 
-	if (down_interruptible(&hdev->driver_input_lock))
-		return -EINTR;
-
+	if (down_interruptible(&hdev->driver_input_lock)) {
+		ret = -EINTR;
+		goto end;
+	}
 	hdev->io_started = false;
+
 	clear_bit(ffs(HID_STAT_REPROBED), &hdev->status);
 
-	if (!hdev->driver)
-		ret = __hid_device_probe(hdev, hdrv);
+	if (!hdev->driver) {
+		id = hid_match_device(hdev, hdrv);
+		if (id == NULL) {
+			ret = -ENODEV;
+			goto unlock;
+		}
 
+		if (hdrv->match) {
+			if (!hdrv->match(hdev, hid_ignore_special_drivers)) {
+				ret = -ENODEV;
+				goto unlock;
+			}
+		} else {
+			/*
+			 * hid-generic implements .match(), so if
+			 * hid_ignore_special_drivers is set, we can safely
+			 * return.
+			 */
+			if (hid_ignore_special_drivers) {
+				ret = -ENODEV;
+				goto unlock;
+			}
+		}
+
+		/* reset the quirks that has been previously set */
+		hdev->quirks = hid_lookup_quirk(hdev);
+		hdev->driver = hdrv;
+		if (hdrv->probe) {
+			ret = hdrv->probe(hdev, id);
+		} else { /* default probe */
+			ret = hid_open_report(hdev);
+			if (!ret)
+				ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
+		}
+		if (ret) {
+			if (hdev->io_started)
+				hid_device_io_stop(hdev);
+			hid_close_report(hdev);
+			hdev->driver = NULL;
+		}
+	}
+unlock:
 	if (!hdev->io_started)
 		up(&hdev->driver_input_lock);
-
+end:
 	return ret;
 }
 

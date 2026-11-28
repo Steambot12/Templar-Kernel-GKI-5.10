@@ -44,29 +44,26 @@ config CPU_IDLE_GOV_HALTPOLL
 
 	  Some virtualized workloads benefit from using it.
 
-config CPU_IDLE_GOV_NAP
-	bool "Neural Adaptive Predictor (NAP) governor"
+config CPU_IDLE_GOV_AEGIS
+	bool "AEGIS governor (Adaptive Energy-Gated Idle Subsystem)"
 	help
-	  This governor predicts, for each idle state, the probability that
-	  the upcoming idle will reach that state's target residency, using a
-	  small neural network (8->8 MLP trunk with an ordinal survival head)
-	  refined by online learning.  It then selects the deepest feasible
-	  state whose predicted survival meets a confidence level tunable via
-	  /sys/devices/system/cpu/nap/confidence.
+	  An energy-ledger cpuidle governor that gates deep idle state entry
+	  on realized residency rather than heuristic prediction. Instead of
+	  demoting to shallow states when background services create runqueue
+	  noise, AEGIS checks whether the upcoming timer window can cover the
+	  energy break-even debt of deeper C-states.
 
-	  All arithmetic is fixed point, so no kernel FPU/SIMD is used and
-	  results are identical across CPUs.
+	  Each state maintains an adaptive debt seeded at its target residency
+	  and scaled by CPU calmness. The scheduler tick is stopped on deep
+	  entries to allow platform power rails to settle into low-power
+	  standby (10mA - 50mA), while standby affinity ensures the CPU quickly
+	  re-enters deep sleep within seconds after serving push notifications
+	  or brief wake events.
 
-	  Select it with the cpuidle.governor=nap kernel command line
+	  Tunables and statistics are exposed via /sys/devices/system/cpu/aegis/.
+
+	  Select it with the cpuidle.governor=aegis kernel command line
 	  argument.
-
-config CPU_IDLE_GOV_NAP_SELFTEST
-	bool "Self-test the NAP governor's fixed-point math at boot"
-	depends on CPU_IDLE_GOV_NAP
-	help
-	  Verify the fixed-point log2, sigmoid and saturating-multiply
-	  kernels during boot and report to dmesg.  Useful when porting to a
-	  new architecture or toolchain.  Say N for production builds.
 
 config DT_IDLE_STATES
 	bool

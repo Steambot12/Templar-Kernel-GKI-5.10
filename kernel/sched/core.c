@@ -950,7 +950,15 @@ unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
  * This knob will not override the system default sched_util_clamp_min defined
  * above.
  */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE;
+/*
+ * Mobile default: leave RT uclamp_min unclamped (0).  Android's audio,
+ * vsync and haptic RT tasks run on SCHED_SPORADIC/SCHED_DEADLINE with
+ * short bursts; a default util_min floor of SCHED_CAPACITY_SCALE (1024,
+ * the upstream value) would pin them near 100% capacity and block deep
+ * sleep plus keep frequency floors high during screen-off.  Raise it via
+ * /proc/sys/kernel/sched_sched_uclamp_util_min_rt_default if needed.
+ */
+unsigned int sysctl_sched_uclamp_util_min_rt_default = 0;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
@@ -8041,12 +8049,38 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 		sched_online_group(tg, parent);
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
-	/* Propagate the effective uclamp value for the new group */
-	mutex_lock(&uclamp_mutex);
-	rcu_read_lock();
-	cpu_util_update_eff(css);
-	rcu_read_unlock();
-	mutex_unlock(&uclamp_mutex);
+	{
+		const char *name = (css->cgroup && css->cgroup->kn) ?
+					css->cgroup->kn->name : NULL;
+		bool is_top_app = name && !strcmp(name, "top-app");
+		bool is_bg = name && (!strcmp(name, "background") ||
+				      !strcmp(name, "system-background"));
+
+		/* static_branch_enable() may sleep; acquire before locks/RCU. */
+		if (is_bg)
+			static_branch_enable(&sched_uclamp_used);
+
+		/* Propagate the effective uclamp value for the new group */
+		mutex_lock(&uclamp_mutex);
+		rcu_read_lock();
+
+		if (is_top_app) {
+			/*
+			 * Foreground UI app: mark latency-sensitive so EAS targets the lowest
+			 * exit-latency idle CPU immediately without synthetic clamp floor inflating
+			 * idle utilization or delaying deep sleep.
+			 */
+			tg->latency_sensitive = 1;
+		} else if (is_bg) {
+			/* Background work: capped to avoid burning power and heating CPU */
+			uclamp_se_set(&tg->uclamp_req[UCLAMP_MAX], 307, false);
+			tg->uclamp_pct[UCLAMP_MAX] = 3000;
+		}
+
+		cpu_util_update_eff(css);
+		rcu_read_unlock();
+		mutex_unlock(&uclamp_mutex);
+	}
 #endif
 
 	trace_android_rvh_cpu_cgroup_online(css);

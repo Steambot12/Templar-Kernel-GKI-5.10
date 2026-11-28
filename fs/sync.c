@@ -291,6 +291,18 @@ int sync_file_range(struct file *file, loff_t offset, loff_t nbytes,
 
 	mapping = file->f_mapping;
 	ret = 0;
+
+	/*
+	 * Fast path: if neither wait flag is set and the address space has no
+	 * dirty or writeback pages, skip write scanning. When WAIT_BEFORE or
+	 * WAIT_AFTER is requested, still invoke file_fdatawait_range() so
+	 * pending writeback errors in wb_err are never silently swallowed.
+	 */
+	if (!(flags & (SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WAIT_AFTER)) &&
+	    !mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) &&
+	    !mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK))
+		goto out;
+
 	if (flags & SYNC_FILE_RANGE_WAIT_BEFORE) {
 		ret = file_fdatawait_range(file, offset, endbyte);
 		if (ret < 0)
