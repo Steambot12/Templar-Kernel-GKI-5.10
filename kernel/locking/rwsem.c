@@ -808,7 +808,7 @@ rwsem_spin_on_owner(struct rw_semaphore *sem)
 		 */
 		barrier();
 
-		if (need_resched() || !owner_on_cpu(owner)) {
+		if (need_resched() || !owner_on_cpu(owner) || ++cnt > 1024) {
 			state = OWNER_NONSPINNABLE;
 			break;
 		}

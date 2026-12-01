@@ -387,7 +387,7 @@ bool mutex_spin_on_owner(struct mutex *lock, struct task_struct *owner,
 		/*
 		 * Use vcpu_is_preempted to detect lock holder preemption issue.
 		 */
-		if (!owner_on_cpu(owner) || need_resched()) {
+		if (!owner_on_cpu(owner) || need_resched() || ++cnt > 1024) {
 			ret = false;
 			break;
 		}
