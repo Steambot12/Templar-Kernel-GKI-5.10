@@ -566,10 +566,25 @@ struct sched_entity {
 	struct sched_avg		avg;
 #endif
 
+#ifdef CONFIG_SCHED_BORE
+	ANDROID_KABI_USE(1, u64 burst_time);
+	_ANDROID_KABI_REPLACE(_ANDROID_KABI_RESERVE(2),
+		struct {
+			u16 prev_burst_penalty;
+			u16 curr_burst_penalty;
+			u16 burst_penalty;
+			u8 burst_score;
+			u8 __bore_pad;
+		}
+	);
+	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_RESERVE(4);
+#else
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
+#endif
 };
 
 struct sched_rt_entity {
@@ -589,10 +604,25 @@ struct sched_rt_entity {
 	struct rt_rq			*my_q;
 #endif
 
+#ifdef CONFIG_SCHED_BORE
+	ANDROID_KABI_USE(1, u64 burst_time);
+	_ANDROID_KABI_REPLACE(_ANDROID_KABI_RESERVE(2),
+		struct {
+			u16 prev_burst_penalty;
+			u16 curr_burst_penalty;
+			u16 burst_penalty;
+			u8 burst_score;
+			u8 __bore_pad;
+		}
+	);
+	ANDROID_KABI_RESERVE(3);
+	ANDROID_KABI_RESERVE(4);
+#else
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
+#endif
 } __randomize_layout;
 
 struct sched_dl_entity {
@@ -1524,8 +1554,13 @@ struct task_struct {
 		unsigned	user_dumpable:1;
 		});
 
+#ifdef CONFIG_SCHED_BORE
+	ANDROID_KABI_USE(3, u64 credit_sleep);
+	ANDROID_KABI_USE2(4, bool futex_waiting, bool stop_bore_update);
+#else
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
+#endif
 	ANDROID_KABI_RESERVE(5);
 	ANDROID_KABI_RESERVE(6);
 	ANDROID_KABI_RESERVE(7);
