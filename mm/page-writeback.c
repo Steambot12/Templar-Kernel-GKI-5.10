@@ -2036,6 +2036,17 @@ int balance_dirty_pages_ratelimited_flags(struct address_space *mapping,
 	if (wb->dirty_exceeded)
 		ratelimit = min(ratelimit, 32 >> (PAGE_SHIFT - 10));
 
+	/*
+	 * BACKPORT (Linux 6.12):
+	 * Fast-path: return without preempt disable when below dirty pause limits.
+	 */
+	if (likely(current->nr_dirtied < ratelimit &&
+		   this_cpu_read(bdp_ratelimits) < ratelimit_pages &&
+		   this_cpu_read(dirty_throttle_leaks) <= 0)) {
+		wb_put(wb);
+		return ret;
+	}
+
 	preempt_disable();
 	/*
 	 * This prevents one CPU to accumulate too many dirtied pages without

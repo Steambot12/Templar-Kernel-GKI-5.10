@@ -2063,6 +2063,13 @@ static inline bool boost_watermark(struct zone *zone)
 
 	max_boost = max(pageblock_nr_pages, max_boost);
 
+	/*
+	 * BACKPORT (Linux 6.12):
+	 * Clamp watermark boost ceiling to prevent runaway reclaim thrashing
+	 * during burst allocations, bounding to at most 1/16th of managed pages.
+	 */
+	max_boost = min(max_boost, zone_managed_pages(zone) >> 4);
+
 	zone->watermark_boost = min(zone->watermark_boost + pageblock_nr_pages,
 		max_boost);
 
