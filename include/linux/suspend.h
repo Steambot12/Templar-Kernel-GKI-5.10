@@ -627,10 +627,12 @@ static inline int pm_dyn_debug_messages_on(void)
 
 /* kernel/power/autosleep.c */
 void queue_up_suspend_work(void);
+suspend_state_t pm_autosleep_state(void);
 
 #else /* !CONFIG_PM_AUTOSLEEP */
 
 static inline void queue_up_suspend_work(void) {}
+static inline suspend_state_t pm_autosleep_state(void) { return PM_SUSPEND_ON; }
 
 #endif /* !CONFIG_PM_AUTOSLEEP */
 
