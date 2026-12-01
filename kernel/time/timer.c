@@ -228,6 +228,18 @@ static DECLARE_WORK(timer_update_work, timer_update_keys);
 #ifdef CONFIG_SMP
 static unsigned int sysctl_timer_migration = 1;
 
+static int __init setup_timer_migration(char *str)
+{
+	unsigned int val;
+
+	if (!str || kstrtouint(str, 0, &val))
+		return 0;
+
+	sysctl_timer_migration = val ? 1 : 0;
+	return 1;
+}
+__setup("timer_migration=", setup_timer_migration);
+
 DEFINE_STATIC_KEY_FALSE(timers_migration_enabled);
 
 static void timers_update_migration(void)

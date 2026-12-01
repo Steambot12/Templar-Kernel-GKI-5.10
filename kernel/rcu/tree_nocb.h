@@ -248,10 +248,22 @@ static bool wake_nocb_gp(struct rcu_data *rdp, bool force)
  * however, LAZY_FLUSH_JIFFIES will ensure no lazy callbacks are
  * left unsubmitted to RCU after those many jiffies.
  */
-#define LAZY_FLUSH_JIFFIES (10 * HZ)
+#define LAZY_FLUSH_JIFFIES (60 * HZ)
 static unsigned long jiffies_till_flush = LAZY_FLUSH_JIFFIES;
 
 #ifdef CONFIG_RCU_LAZY
+static int __init setup_rcu_lazy_flush_ms(char *str)
+{
+	unsigned long ms;
+
+	if (!str || kstrtoul(str, 0, &ms))
+		return 0;
+
+	jiffies_till_flush = ms ? max(1UL, msecs_to_jiffies(ms)) : LAZY_FLUSH_JIFFIES;
+	return 1;
+}
+__setup("rcu_lazy_flush_ms=", setup_rcu_lazy_flush_ms);
+
 // To be called only from test code.
 void rcu_lazy_set_jiffies_till_flush(unsigned long jif)
 {
@@ -282,13 +294,17 @@ static void wake_nocb_gp_defer(struct rcu_data *rdp, int waketype,
 	 * Bypass wakeup overrides previous deferments. In case of
 	 * callback storms, no need to wake up too early.
 	 */
-	if (waketype == RCU_NOCB_WAKE_LAZY &&
-	    rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_NOT) {
-		mod_timer(&rdp_gp->nocb_timer, jiffies + jiffies_till_flush);
-		WRITE_ONCE(rdp_gp->nocb_defer_wakeup, waketype);
+	if (waketype == RCU_NOCB_WAKE_LAZY) {
+		if (rdp_gp->nocb_defer_wakeup == RCU_NOCB_WAKE_NOT) {
+			mod_timer(&rdp_gp->nocb_timer, jiffies + jiffies_till_flush);
+			WRITE_ONCE(rdp_gp->nocb_defer_wakeup, waketype);
+		}
 	} else if (waketype == RCU_NOCB_WAKE_BYPASS) {
-		mod_timer(&rdp_gp->nocb_timer, jiffies + 2);
-		WRITE_ONCE(rdp_gp->nocb_defer_wakeup, waketype);
+		if (rdp_gp->nocb_defer_wakeup < RCU_NOCB_WAKE_BYPASS ||
+		    rdp_gp->nocb_defer_wakeup == RCU_NOCB_WAKE_LAZY) {
+			mod_timer(&rdp_gp->nocb_timer, jiffies + 2);
+			WRITE_ONCE(rdp_gp->nocb_defer_wakeup, waketype);
+		}
 	} else {
 		if (rdp_gp->nocb_defer_wakeup < RCU_NOCB_WAKE)
 			mod_timer(&rdp_gp->nocb_timer, jiffies + 1);
