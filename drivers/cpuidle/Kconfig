@@ -33,6 +33,13 @@ config CPU_IDLE_GOV_TEO
 	  Some workloads benefit from using it and it generally should be safe
 	  to use.  Say Y here if you are not happy with the alternatives.
 
+config CPU_IDLE_GOV_AEGIS
+	bool "AEGIS governor (Adaptive Energy-Gated Idle Subsystem)"
+	help
+	  Energy-ledger cpuidle governor that tracks idle residency balance
+	  across deep-sleep states using fixed-point math and gates deep
+	  states on paid residency.
+
 config CPU_IDLE_GOV_HALTPOLL
 	bool "Haltpoll governor (for virtualized systems)"
 	depends on KVM_GUEST
