@@ -486,7 +486,8 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 		binder_alloc_debug(BINDER_DEBUG_USER_ERROR,
 				   "%d: binder_alloc_buf size %zd failed, no address space\n",
 				   alloc->pid, size);
-		debug_no_space_locked(alloc);
+		if (unlikely(binder_alloc_debug_mask & BINDER_DEBUG_USER_ERROR))
+			debug_no_space_locked(alloc);
 		buffer = ERR_PTR(-ENOSPC);
 		goto out;
 	}
