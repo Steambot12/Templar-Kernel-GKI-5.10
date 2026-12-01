@@ -10844,12 +10844,32 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 		sched_online_group(tg, parent);
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
-	/* Propagate the effective uclamp value for the new group */
-	mutex_lock(&uclamp_mutex);
-	rcu_read_lock();
-	cpu_util_update_eff(css);
-	rcu_read_unlock();
-	mutex_unlock(&uclamp_mutex);
+	{
+		const char *name = (css->cgroup && css->cgroup->kn) ?
+					css->cgroup->kn->name : NULL;
+		bool is_top_app = name && !strcmp(name, "top-app");
+		bool is_bg = name && (!strcmp(name, "background") ||
+				      !strcmp(name, "system-background"));
+
+		/* static_branch_enable() may sleep; acquire before locks/RCU. */
+		if (is_bg)
+			static_branch_enable(&sched_uclamp_used);
+
+		/* Propagate the effective uclamp value for the new group */
+		mutex_lock(&uclamp_mutex);
+		rcu_read_lock();
+
+		if (is_top_app) {
+			tg->latency_sensitive = 1;
+		} else if (is_bg) {
+			uclamp_se_set(&tg->uclamp_req[UCLAMP_MAX], 307, false);
+			tg->uclamp_pct[UCLAMP_MAX] = 3000;
+		}
+
+		cpu_util_update_eff(css);
+		rcu_read_unlock();
+		mutex_unlock(&uclamp_mutex);
+	}
 #endif
 
 	trace_android_rvh_cpu_cgroup_online(css);

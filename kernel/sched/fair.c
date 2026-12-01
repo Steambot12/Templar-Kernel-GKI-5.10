@@ -5575,7 +5575,12 @@ static inline int util_fits_cpu(unsigned long util,
 	 * goal is to cap the task. So it's okay if it's getting less.
 	 */
 	capacity_orig = capacity_orig_of(cpu);
-	capacity_orig_thermal = capacity_orig - arch_scale_thermal_pressure(cpu);
+	{
+		unsigned long th_pressure = arch_scale_thermal_pressure(cpu);
+
+		capacity_orig_thermal = (capacity_orig > th_pressure) ?
+					(capacity_orig - th_pressure) : 1;
+	}
 
 	/*
 	 * We want to force a task to fit a cpu as implied by uclamp_max.
@@ -8633,8 +8638,51 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	target = prev_cpu;
 
 	sync_entity_load_avg(&p->se);
-	if (!task_util_est(p) && p_util_min == 0)
-		goto unlock;
+	{
+		struct perf_domain *min_pd = pd, *it_pd;
+		unsigned long min_cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
+
+		for (it_pd = pd->next; it_pd; it_pd = it_pd->next) {
+			unsigned long cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(it_pd)));
+
+			if (cap < min_cap) {
+				min_cap = cap;
+				min_pd = it_pd;
+			}
+		}
+
+		if (!uclamp_boosted(p) && available_idle_cpu(prev_cpu) &&
+		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
+		    task_fits_cpu(p, prev_cpu)) {
+			int min_cpu = cpumask_first_and(perf_domain_span(min_pd),
+							p->cpus_ptr);
+
+			if (cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd)) ||
+			    min_cpu >= nr_cpu_ids ||
+			    !task_fits_cpu(p, min_cpu)) {
+				rcu_read_unlock();
+				return prev_cpu;
+			}
+		}
+
+		if (!task_util_est(p) && p_util_min == 0) {
+			int idle_cpu = -1;
+
+			for_each_cpu_and(cpu, perf_domain_span(min_pd), sched_domain_span(sd)) {
+				if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+					continue;
+				if (available_idle_cpu(cpu)) {
+					idle_cpu = cpu;
+					break;
+				}
+			}
+			if (idle_cpu >= 0) {
+				rcu_read_unlock();
+				return idle_cpu;
+			}
+			goto unlock;
+		}
+	}
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
 
@@ -8654,8 +8702,13 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 		/* Account thermal pressure for the energy estimation */
 		cpu = cpumask_first(cpus);
-		cpu_thermal_cap = arch_scale_cpu_capacity(cpu);
-		cpu_thermal_cap -= arch_scale_thermal_pressure(cpu);
+		{
+			unsigned long orig_cap = arch_scale_cpu_capacity(cpu);
+			unsigned long therm_press = arch_scale_thermal_pressure(cpu);
+
+			cpu_thermal_cap = (orig_cap > therm_press) ?
+					  (orig_cap - therm_press) : 1;
+		}
 
 		eenv.cpu_cap = cpu_thermal_cap;
 		eenv.pd_cap = 0;
