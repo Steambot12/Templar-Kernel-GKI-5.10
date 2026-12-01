@@ -340,10 +340,12 @@ static inline void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
 }
 
 /*
- * This is meant to avoid soft lock-ups on large TLB flushing ranges and not
- * necessarily a performance improvement.
+ * BACKPORT (Linux 6.12):
+ * On mobile ARM64 architectures, issuing hundreds of individual TLBI
+ * operations stalls the inter-core interconnect bus. Cap threshold to 64
+ * pages so larger unmaps perform a single fast ASID flush.
  */
-#define MAX_TLBI_OPS	PTRS_PER_PTE
+#define MAX_TLBI_OPS	64
 
 /*
  * __flush_tlb_range_op - Perform TLBI operation upon a range
