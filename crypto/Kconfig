@@ -1289,6 +1289,16 @@ config CRYPTO_ZSTD
 
 	  See https://github.com/facebook/zstd for further information.
 
+config CRYPTO_ZSTDN
+	tristate "OPlus Fast Zstandard-N (zstdn / zstdn_o)"
+	select CRYPTO_ALGAPI
+	select CRYPTO_ACOMP2
+	select ZSTD_COMPRESS
+	select ZSTD_DECOMPRESS
+	help
+	  Fast Zstandard-N (zstdn / zstdn_o) compression algorithms tailored
+	  for low-latency mobile ZRAM page swapping.
+
 endmenu
 
 menu "Random number generation"
