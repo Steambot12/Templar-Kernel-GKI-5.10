@@ -379,6 +379,11 @@ int dma_fence_signal_timestamp_locked(struct dma_fence *fence,
 	list_replace(&fence->cb_list, &cb_list);
 
 	fence->timestamp = timestamp;
+	/*
+	 * Ensure the timestamp write is ordered before setting
+	 * DMA_FENCE_FLAG_TIMESTAMP_BIT on weakly ordered architectures.
+	 */
+	smp_mb__before_atomic();
 	set_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags);
 	trace_dma_fence_signaled(fence);
 
