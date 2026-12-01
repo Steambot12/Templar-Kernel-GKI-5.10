@@ -885,3 +885,52 @@ struct cpufreq_governor *cpufreq_default_governor(void)
 #endif
 
 cpufreq_governor_init(schedutil_gov);
+
+#ifdef CONFIG_CPU_FREQ_GOV_VORPAL
+/**
+ * vorpal_get_util - Linux 6.6 utilization helper for the Vorpal governor.
+ *
+ * Uses native effective_cpu_util() and cpu_util_cfs_boost() so both upstream
+ * PELT and vendor scheduler hooks (e.g. WALT/EAS) feed Vorpal without the
+ * +25% margin applied by schedutil's map_util_perf().
+ */
+void vorpal_get_util(int cpu, unsigned long boost,
+		     unsigned long *out_util, unsigned long *out_bw_min)
+{
+	struct rq *rq = cpu_rq(cpu);
+	unsigned long max_cap = arch_scale_cpu_capacity(cpu);
+	unsigned long util;
+
+	*out_bw_min = cpu_bw_dl(rq);
+	util = effective_cpu_util(cpu, cpu_util_cfs_boost(cpu),
+				  FREQUENCY_UTIL, NULL);
+	if (boost > util)
+		util = boost;
+
+	*out_util = min(util, max_cap);
+}
+EXPORT_SYMBOL_GPL(vorpal_get_util);
+
+bool vorpal_dl_bw_exceeded(int cpu, unsigned long bw_min)
+{
+	return cpu_bw_dl(cpu_rq(cpu)) > bw_min;
+}
+EXPORT_SYMBOL_GPL(vorpal_dl_bw_exceeded);
+
+int vorpal_setattr_sugov(struct task_struct *t)
+{
+	struct sched_attr attr = {
+		.size		= sizeof(struct sched_attr),
+		.sched_policy	= SCHED_DEADLINE,
+		.sched_flags	= SCHED_FLAG_SUGOV,
+		.sched_nice	= 0,
+		.sched_priority	= 0,
+		.sched_runtime	=  1000000,
+		.sched_deadline = 10000000,
+		.sched_period	= 10000000,
+	};
+
+	return sched_setattr_nocheck(t, &attr);
+}
+EXPORT_SYMBOL_GPL(vorpal_setattr_sugov);
+#endif /* CONFIG_CPU_FREQ_GOV_VORPAL */
