@@ -171,6 +171,30 @@ config ZSWAP_ZPOOL_DEFAULT
        default "zsmalloc" if ZSWAP_ZPOOL_DEFAULT_ZSMALLOC
        default ""
 
+config ANON_MIN_RATIO
+	int "Default value for vm.anon_min_ratio"
+	range 0 100
+	default 0
+	help
+	  This option sets the default value for vm.anon_min_ratio sysctl knob.
+	  Provides hard protection of anonymous memory under reclaim pressure.
+
+config CLEAN_LOW_RATIO
+	int "Default value for vm.clean_low_ratio"
+	range 0 100
+	default 0
+	help
+	  This option sets the default value for vm.clean_low_ratio sysctl knob.
+	  Provides best-effort protection of clean file pages.
+
+config CLEAN_MIN_RATIO
+	int "Default value for vm.clean_min_ratio"
+	range 0 100
+	default 0
+	help
+	  This option sets the default value for vm.clean_min_ratio sysctl knob.
+	  Provides hard protection of clean file pages under reclaim pressure.
+
 config ZBUD
 	tristate "2:1 compression allocator (zbud)"
 	depends on ZSWAP

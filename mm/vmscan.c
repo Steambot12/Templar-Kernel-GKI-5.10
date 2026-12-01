@@ -150,6 +150,11 @@ struct scan_control {
 	/* The file folios on the current node are dangerously low */
 	unsigned int file_is_tiny:1;
 
+	/* Working-set protection watermarks (le9uo) */
+	unsigned int anon_below_min:1;
+	unsigned int clean_below_low:1;
+	unsigned int clean_below_min:1;
+
 	/* Always discard instead of demoting to lower tier memory */
 	unsigned int no_demotion:1;
 
@@ -204,6 +209,88 @@ struct scan_control {
  * From 0 .. MAX_SWAPPINESS.  Higher means more swappy.
  */
 int vm_swappiness = 60;
+
+int sysctl_workingset_protection __read_mostly = 1;
+u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
+u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
+u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
+static u64 sysctl_anon_min_ratio_kb  __read_mostly = 0;
+static u64 sysctl_clean_low_ratio_kb __read_mostly = 0;
+static u64 sysctl_clean_min_ratio_kb __read_mostly = 0;
+static u64 workingset_protection_prev_totalram __read_mostly = 0;
+
+int vm_workingset_protection_update_handler(struct ctl_table *table, int write,
+		void *buffer, size_t *lenp, loff_t *ppos)
+{
+	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+
+	if (ret || !write)
+		return ret;
+
+	workingset_protection_prev_totalram = 0;
+	return 0;
+}
+
+static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
+{
+	unsigned long node_mem_total;
+	struct sysinfo i;
+
+	if (!sysctl_workingset_protection) {
+		sc->anon_below_min = 0;
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+		return;
+	}
+
+	if (likely(sysctl_anon_min_ratio ||
+		   sysctl_clean_low_ratio ||
+		   sysctl_clean_min_ratio)) {
+#ifdef CONFIG_NUMA
+		si_meminfo_node(&i, pgdat->node_id);
+#else
+		si_meminfo(&i);
+#endif
+		node_mem_total = i.totalram;
+
+		if (unlikely(workingset_protection_prev_totalram != node_mem_total)) {
+			sysctl_anon_min_ratio_kb  =
+				node_mem_total * sysctl_anon_min_ratio  / 100;
+			sysctl_clean_low_ratio_kb =
+				node_mem_total * sysctl_clean_low_ratio / 100;
+			sysctl_clean_min_ratio_kb =
+				node_mem_total * sysctl_clean_min_ratio / 100;
+			workingset_protection_prev_totalram = node_mem_total;
+		}
+	}
+
+	if (sysctl_anon_min_ratio) {
+		unsigned long reclaimable_anon =
+			node_page_state(pgdat, NR_ACTIVE_ANON) +
+			node_page_state(pgdat, NR_INACTIVE_ANON) +
+			node_page_state(pgdat, NR_ISOLATED_ANON);
+
+		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
+	} else {
+		sc->anon_below_min = 0;
+	}
+
+	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
+		unsigned long reclaimable_file =
+			node_page_state(pgdat, NR_ACTIVE_FILE) +
+			node_page_state(pgdat, NR_INACTIVE_FILE) +
+			node_page_state(pgdat, NR_ISOLATED_FILE);
+		unsigned long dirty = node_page_state(pgdat, NR_FILE_DIRTY);
+		unsigned long clean = likely(reclaimable_file > dirty) ?
+				      reclaimable_file - dirty : 0;
+
+		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
+		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
+	} else {
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+	}
+}
 
 LIST_HEAD(shrinker_list);
 DECLARE_RWSEM(shrinker_rwsem);
@@ -1876,6 +1963,9 @@ retry:
 		if (!sc->may_unmap && folio_mapped(folio))
 			goto keep_locked;
 
+		if (folio_is_file_lru(folio) ? sc->clean_below_min : sc->anon_below_min)
+			goto keep_locked;
+
 		/* folio_update_gen() tried to promote this page? */
 		if (lru_gen_enabled() && !ignore_references &&
 		    folio_mapped(folio) && folio_test_referenced(folio))
@@ -3131,6 +3221,8 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 	struct lruvec *target_lruvec;
 	bool bypass = false;
 
+	prepare_workingset_protection(pgdat, sc);
+
 	if (lru_gen_enabled())
 		return;
 
@@ -3298,6 +3390,11 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 		goto out;
 	}
 
+	if (sc->clean_below_low || sc->clean_below_min) {
+		scan_balance = SCAN_ANON;
+		goto out;
+	}
+
 	trace_android_rvh_set_balance_anon_file_reclaim(&balance_anon_file_reclaim);
 
 	/*
@@ -3446,6 +3543,9 @@ out:
 			/* Look ma, no brain */
 			BUG();
 		}
+
+		if (file ? sc->clean_below_min : sc->anon_below_min)
+			scan = 0;
 
 		nr[lru] = scan;
 	}
@@ -5436,6 +5536,19 @@ static int isolate_folios(struct lruvec *lruvec, struct scan_control *sc, int sw
 		type = get_type_to_scan(lruvec, swappiness, &tier);
 
 	trace_android_vh_isolate_folio_type(swappiness, &type, &tier, &type_to_scan);
+	if (sc->priority > 1) {
+		if (sc->clean_below_min && !sc->anon_below_min &&
+		    swappiness && mem_cgroup_get_nr_swap_pages(lruvec_memcg(lruvec)) > 0) {
+			type = LRU_GEN_ANON;
+			type_to_scan = 1;
+		} else if (sc->anon_below_min && !sc->clean_below_min) {
+			type = LRU_GEN_FILE;
+			type_to_scan = 1;
+		} else if (sc->clean_below_low && !sc->anon_below_min &&
+			   swappiness && mem_cgroup_get_nr_swap_pages(lruvec_memcg(lruvec)) > 0) {
+			type = LRU_GEN_ANON;
+		}
+	}
 	for (i = !swappiness; i < type_to_scan; i++) {
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
@@ -5913,6 +6026,12 @@ static void lru_gen_shrink_node(struct pglist_data *pgdat, struct scan_control *
 	set_mm_walk(pgdat, sc->proactive);
 
 	set_initial_priority(pgdat, sc);
+
+	prepare_workingset_protection(pgdat, sc);
+	if (sc->priority <= 1) {
+		sc->clean_below_min = 0;
+		sc->anon_below_min = 0;
+	}
 
 	if (current_is_kswapd())
 		sc->nr_reclaimed = 0;
@@ -6618,6 +6737,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long nr_reclaimed = 0;
 	unsigned long nr_to_reclaim = sc->nr_to_reclaim;
 	bool proportional_reclaim;
+	bool saved_clean_min = sc->clean_below_min;
+	bool saved_anon_min = sc->anon_below_min;
 	struct blk_plug plug;
 	bool bypass = false;
 	bool shrink_bypass = false;
@@ -6628,6 +6749,36 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	}
 
 	get_scan_count(lruvec, sc, nr);
+
+	{
+		bool all_zero = true;
+
+		for_each_evictable_lru(lru) {
+			if (nr[lru]) {
+				all_zero = false;
+				break;
+			}
+		}
+		if (all_zero) {
+			struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+			bool can_swap = sc->may_swap &&
+					mem_cgroup_get_nr_swap_pages(memcg) > 0;
+
+			for_each_evictable_lru(lru) {
+				unsigned long size;
+
+				if (!is_file_lru(lru) && !can_swap)
+					continue;
+				size = lruvec_lru_size(lruvec, lru,
+						       sc->reclaim_idx);
+				if (size)
+					nr[lru] = max(1UL, size >> sc->priority);
+			}
+			sc->clean_below_min = 0;
+			if (can_swap)
+				sc->anon_below_min = 0;
+		}
+	}
 
 	/* Record the original scan target for proportional adjustments later */
 	memcpy(targets, nr, sizeof(nr));
@@ -6729,6 +6880,8 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 
 out:
 	blk_finish_plug(&plug);
+	sc->clean_below_min = saved_clean_min;
+	sc->anon_below_min = saved_anon_min;
 	sc->nr_reclaimed += nr_reclaimed;
 	trace_android_vh_rebalance_anon_lru_bypass(&bypass);
 	if (bypass)
