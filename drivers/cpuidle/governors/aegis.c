@@ -40,7 +40,7 @@
 
 #define AEGIS_COLD_CALM			AEGIS_ONE
 #define AEGIS_RECOVERY_TIME_NS		(100ULL * NSEC_PER_MSEC)
-#define AEGIS_DEEP_AFFINITY_NS		(1000000000ULL)
+#define AEGIS_DEEP_AFFINITY_NS		(5000000000ULL)
 #define AEGIS_LONG_SLEEP_NS		(25ULL * NSEC_PER_MSEC)
 
 struct aegis_stats {
@@ -153,7 +153,12 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	window_s64 = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
 	window_ns = window_s64 < 0 ? 0 : (u64)window_s64;
 	eff_window_ns = window_ns;
-	if (d->irq_miss_streak >= 3 && d->est_sleep_ns)
+	/*
+	 * Clamp only sub-25ms idle windows using periodic IRQ history so
+	 * genuine long standby windows always remain eligible for deep sleep.
+	 */
+	if (window_ns < AEGIS_LONG_SLEEP_NS &&
+	    d->irq_miss_streak >= 3 && d->est_sleep_ns)
 		eff_window_ns = min(window_ns, d->est_sleep_ns);
 
 	in_deep_affinity = d->deep_affinity &&
@@ -305,12 +310,16 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 			((d->est_sleep_ns * 3 + measured) >> 2) : measured;
 		if (d->irq_miss_streak < 8)
 			d->irq_miss_streak++;
-		d->deep_affinity = false;
-		d->calm = max_t(u32, d->calm - (d->calm >> 2), AEGIS_ONE >> 2);
+		if (d->irq_miss_streak >= 3)
+			d->deep_affinity = false;
+		if (d->deep_affinity)
+			d->calm = max_t(u32, d->calm - (d->calm >> 3), AEGIS_ONE >> 1);
+		else
+			d->calm = max_t(u32, d->calm - (d->calm >> 2), AEGIS_ONE >> 2);
 	} else {
 		next = debt + (debt >> AEGIS_DEBT_GROW_SHIFT);
 		d->debt[index] = min_t(s64, next, hi);
-		if (d->debt[index] > lo && !d->last_miss_ns)
+		if (!d->last_miss_ns)
 			d->last_miss_ns = now_ns;
 		d->est_sleep_ns = d->est_sleep_ns ?
 			((d->est_sleep_ns * 3 + measured) >> 2) : measured;
