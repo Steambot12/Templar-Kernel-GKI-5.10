@@ -8007,7 +8007,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = prev_cpu, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap;
+	unsigned long max_spare_cap_ls = 0, target_cap, min_cap = 0;
 	unsigned long cpu_cap, util, base_energy = 0;
 	bool boosted, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
@@ -8037,7 +8037,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	{
 		struct perf_domain *min_pd = pd, *it_pd;
-		unsigned long min_cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
+
+		min_cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
 
 		for (it_pd = pd->next; it_pd; it_pd = it_pd->next) {
 			unsigned long cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(it_pd)));
@@ -8049,25 +8050,34 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 
 		/*
-		 * Short-circuit to idle prev_cpu when it is in min_pd, when the
-		 * task cannot run on/fit min_pd, or when the task carries
-		 * meaningful active utilization (>= 25% of min_pd capacity) so
-		 * game/render threads keep cache locality instead of bouncing
-		 * down to LITTLE and back. Truly light/background tasks still
-		 * go through EAS packing onto min_pd.
+		 * Short-circuit to idle prev_cpu when:
+		 * - it is on Big/Prime and the task is boosted/latency-sensitive
+		 *   or carries active utilization (>= 25% of min_pd capacity), or
+		 * - unboosted task is in min_pd or cannot run on/fit min_pd.
+		 * This keeps active game/render threads cache-warm on their
+		 * Big/Prime core instead of bouncing across clusters every frame.
 		 */
-		if (!uclamp_boosted(p) && available_idle_cpu(prev_cpu) &&
+		if (available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
 		    task_fits_cpu(p, prev_cpu)) {
-			int min_cpu = cpumask_first_and(perf_domain_span(min_pd),
-							p->cpus_ptr);
+			bool in_min_pd = cpumask_test_cpu(prev_cpu,
+							  perf_domain_span(min_pd));
 
-			if (cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd)) ||
-			    min_cpu >= nr_cpu_ids ||
-			    !task_fits_cpu(p, min_cpu) ||
-			    task_util_est(p) >= (min_cap >> 2)) {
-				rcu_read_unlock();
-				return prev_cpu;
+			if (uclamp_boosted(p) || uclamp_latency_sensitive(p)) {
+				if (!in_min_pd) {
+					rcu_read_unlock();
+					return prev_cpu;
+				}
+			} else {
+				int min_cpu = cpumask_first_and(perf_domain_span(min_pd),
+								p->cpus_ptr);
+
+				if (in_min_pd || min_cpu >= nr_cpu_ids ||
+				    !task_fits_cpu(p, min_cpu) ||
+				    task_util_est(p) >= (min_cap >> 2)) {
+					rcu_read_unlock();
+					return prev_cpu;
+				}
 			}
 		}
 
@@ -8101,105 +8111,111 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	latency_sensitive = uclamp_latency_sensitive(p);
 	boosted = uclamp_boosted(p);
-	target_cap = boosted ? 0 : ULONG_MAX;
+	{
+		bool prefer_high_cap = boosted ||
+			(latency_sensitive && min_cap &&
+			 task_util_est(p) >= (min_cap >> 2));
 
-	for (; pd; pd = pd->next) {
-		unsigned long cur_delta, spare_cap, max_spare_cap = 0;
-		unsigned long rq_util_min, rq_util_max;
-		unsigned long util_min, util_max;
-		unsigned long base_energy_pd;
-		int max_spare_cap_cpu = -1;
+		target_cap = prefer_high_cap ? 0 : ULONG_MAX;
 
-		/* Compute the 'base' energy of the pd, without @p */
-		base_energy_pd = compute_energy(p, -1, pd);
-		base_energy += base_energy_pd;
+		for (; pd; pd = pd->next) {
+			unsigned long cur_delta, spare_cap, max_spare_cap = 0;
+			unsigned long rq_util_min, rq_util_max;
+			unsigned long util_min, util_max;
+			unsigned long base_energy_pd;
+			int max_spare_cap_cpu = -1;
 
-		for_each_cpu_and(cpu, perf_domain_span(pd), sched_domain_span(sd)) {
-			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
-				continue;
+			/* Compute the 'base' energy of the pd, without @p */
+			base_energy_pd = compute_energy(p, -1, pd);
+			base_energy += base_energy_pd;
 
-			util = cpu_util_next(cpu, p, cpu);
-			cpu_cap = capacity_of(cpu);
-			spare_cap = cpu_cap;
-			lsub_positive(&spare_cap, util);
+			for_each_cpu_and(cpu, perf_domain_span(pd), sched_domain_span(sd)) {
+				if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+					continue;
 
-			/*
-			 * Skip CPUs that cannot satisfy the capacity request.
-			 * IOW, placing the task there would make the CPU
-			 * overutilized. Take uclamp into account to see how
-			 * much capacity we can get out of the CPU; this is
-			 * aligned with schedutil_cpu_util().
-			 */
-			if (uclamp_is_used()) {
-				if (uclamp_rq_is_idle(cpu_rq(cpu))) {
-					util_min = p_util_min;
-					util_max = p_util_max;
-				} else {
-					/*
-					 * Open code uclamp_rq_util_with() except for
-					 * the clamp() part. Ie: apply max aggregation
-					 * only. util_fits_cpu() logic requires to
-					 * operate on non clamped util but must use the
-					 * max-aggregated uclamp_{min, max}.
-					 */
-					rq_util_min = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MIN);
-					rq_util_max = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
+				util = cpu_util_next(cpu, p, cpu);
+				cpu_cap = capacity_of(cpu);
+				spare_cap = cpu_cap;
+				lsub_positive(&spare_cap, util);
 
-					util_min = max(rq_util_min, p_util_min);
-					util_max = max(rq_util_max, p_util_max);
+				/*
+				 * Skip CPUs that cannot satisfy the capacity request.
+				 * IOW, placing the task there would make the CPU
+				 * overutilized. Take uclamp into account to see how
+				 * much capacity we can get out of the CPU; this is
+				 * aligned with schedutil_cpu_util().
+				 */
+				if (uclamp_is_used()) {
+					if (uclamp_rq_is_idle(cpu_rq(cpu))) {
+						util_min = p_util_min;
+						util_max = p_util_max;
+					} else {
+						/*
+						 * Open code uclamp_rq_util_with() except for
+						 * the clamp() part. Ie: apply max aggregation
+						 * only. util_fits_cpu() logic requires to
+						 * operate on non clamped util but must use the
+						 * max-aggregated uclamp_{min, max}.
+						 */
+						rq_util_min = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MIN);
+						rq_util_max = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
+
+						util_min = max(rq_util_min, p_util_min);
+						util_max = max(rq_util_max, p_util_max);
+					}
+				}
+				if (!util_fits_cpu(util, util_min, util_max, cpu))
+					continue;
+
+				/* Always use prev_cpu as a candidate. */
+				if (!latency_sensitive && cpu == prev_cpu) {
+					prev_delta = compute_energy(p, prev_cpu, pd);
+					prev_delta -= base_energy_pd;
+					best_delta = min(best_delta, prev_delta);
+				}
+
+				/*
+				 * Find the CPU with the maximum spare capacity in
+				 * the performance domain
+				 */
+				if (spare_cap > max_spare_cap) {
+					max_spare_cap = spare_cap;
+					max_spare_cap_cpu = cpu;
+				}
+
+				if (!latency_sensitive)
+					continue;
+
+				if (idle_cpu(cpu)) {
+					cpu_cap = capacity_orig_of(cpu);
+					if (prefer_high_cap && cpu_cap < target_cap)
+						continue;
+					if (!prefer_high_cap && cpu_cap > target_cap)
+						continue;
+					idle = idle_get_state(cpu_rq(cpu));
+					if (idle && idle->exit_latency > min_exit_lat &&
+							cpu_cap == target_cap)
+						continue;
+
+					if (idle)
+						min_exit_lat = idle->exit_latency;
+					target_cap = cpu_cap;
+					best_idle_cpu = cpu;
+				} else if (spare_cap > max_spare_cap_ls) {
+					max_spare_cap_ls = spare_cap;
+					max_spare_cap_cpu_ls = cpu;
 				}
 			}
-			if (!util_fits_cpu(util, util_min, util_max, cpu))
-				continue;
 
-			/* Always use prev_cpu as a candidate. */
-			if (!latency_sensitive && cpu == prev_cpu) {
-				prev_delta = compute_energy(p, prev_cpu, pd);
-				prev_delta -= base_energy_pd;
-				best_delta = min(best_delta, prev_delta);
-			}
-
-			/*
-			 * Find the CPU with the maximum spare capacity in
-			 * the performance domain
-			 */
-			if (spare_cap > max_spare_cap) {
-				max_spare_cap = spare_cap;
-				max_spare_cap_cpu = cpu;
-			}
-
-			if (!latency_sensitive)
-				continue;
-
-			if (idle_cpu(cpu)) {
-				cpu_cap = capacity_orig_of(cpu);
-				if (boosted && cpu_cap < target_cap)
-					continue;
-				if (!boosted && cpu_cap > target_cap)
-					continue;
-				idle = idle_get_state(cpu_rq(cpu));
-				if (idle && idle->exit_latency > min_exit_lat &&
-						cpu_cap == target_cap)
-					continue;
-
-				if (idle)
-					min_exit_lat = idle->exit_latency;
-				target_cap = cpu_cap;
-				best_idle_cpu = cpu;
-			} else if (spare_cap > max_spare_cap_ls) {
-				max_spare_cap_ls = spare_cap;
-				max_spare_cap_cpu_ls = cpu;
-			}
-		}
-
-		/* Evaluate the energy impact of using this CPU. */
-		if (!latency_sensitive && max_spare_cap_cpu >= 0 &&
-						max_spare_cap_cpu != prev_cpu) {
-			cur_delta = compute_energy(p, max_spare_cap_cpu, pd);
-			cur_delta -= base_energy_pd;
-			if (cur_delta < best_delta) {
-				best_delta = cur_delta;
-				best_energy_cpu = max_spare_cap_cpu;
+			/* Evaluate the energy impact of using this CPU. */
+			if (!latency_sensitive && max_spare_cap_cpu >= 0 &&
+							max_spare_cap_cpu != prev_cpu) {
+				cur_delta = compute_energy(p, max_spare_cap_cpu, pd);
+				cur_delta -= base_energy_pd;
+				if (cur_delta < best_delta) {
+					best_delta = cur_delta;
+					best_energy_cpu = max_spare_cap_cpu;
+				}
 			}
 		}
 	}
