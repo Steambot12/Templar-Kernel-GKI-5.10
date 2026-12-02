@@ -40,7 +40,7 @@
 
 #define AEGIS_COLD_CALM			AEGIS_ONE
 #define AEGIS_RECOVERY_TIME_NS		(100ULL * NSEC_PER_MSEC)
-#define AEGIS_DEEP_AFFINITY_NS		(5000000000ULL)
+#define AEGIS_DEEP_AFFINITY_NS		(1000000000ULL)
 #define AEGIS_LONG_SLEEP_NS		(25ULL * NSEC_PER_MSEC)
 
 struct aegis_stats {
@@ -57,6 +57,8 @@ struct aegis_cpu_data {
 	u32	calm;
 	u64	last_wake_ns;
 	u64	last_miss_ns;
+	u64	est_sleep_ns;
+	u8	irq_miss_streak;
 	bool	deep_affinity;
 	unsigned int headroom_millths;
 	bool	initialized;
@@ -78,6 +80,8 @@ static void aegis_reset_ledger(struct aegis_cpu_data *d,
 	d->calm = AEGIS_COLD_CALM;
 	d->last_wake_ns = 0;
 	d->last_miss_ns = 0;
+	d->est_sleep_ns = 0;
+	d->irq_miss_streak = 0;
 	d->deep_affinity = false;
 }
 
@@ -111,6 +115,10 @@ static void aegis_decay_penalties(struct aegis_cpu_data *d,
 		d->last_miss_ns = 0;
 	else
 		d->last_miss_ns = now_ns;
+
+	/* 100ms without misses means any periodic IRQ burst has ended. */
+	d->est_sleep_ns = 0;
+	d->irq_miss_streak = 0;
 }
 
 static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
@@ -120,7 +128,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	ktime_t delta_tick;
 	s64 headroom, charge_scale, pay;
 	s64 window_s64;
-	u64 window_ns, now_ns;
+	u64 window_ns, eff_window_ns, now_ns;
 	int i, idx = 0;
 	s64 latency_req;
 	bool in_deep_affinity;
@@ -144,6 +152,9 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 
 	window_s64 = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
 	window_ns = window_s64 < 0 ? 0 : (u64)window_s64;
+	eff_window_ns = window_ns;
+	if (d->irq_miss_streak >= 3 && d->est_sleep_ns)
+		eff_window_ns = min(window_ns, d->est_sleep_ns);
 
 	in_deep_affinity = d->deep_affinity &&
 			   (now_ns - d->last_wake_ns < AEGIS_DEEP_AFFINITY_NS);
@@ -182,7 +193,7 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 				      (s64)st->target_residency_ns * 3 / 2);
 		}
 
-		if ((s64)window_ns < pay)
+		if ((s64)eff_window_ns < pay)
 			continue;
 
 		idx = i;
@@ -243,6 +254,8 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 	if (index >= 1 && measured >= AEGIS_LONG_SLEEP_NS) {
 		d->deep_affinity = true;
 		d->calm = AEGIS_ONE;
+		d->est_sleep_ns = 0;
+		d->irq_miss_streak = 0;
 	}
 
 	/* State 0 anti-trap */
@@ -253,6 +266,12 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 			s64 d1_lo = max_t(s64, (s64)drv->states[1].target_residency_ns, 1);
 			d->debt[1] = max_t(s64, d1 - (d1 >> AEGIS_DEBT_SHRINK_SHIFT), d1_lo);
 			d->calm = min_t(u32, d->calm + ((AEGIS_ONE - d->calm) >> 2), AEGIS_ONE);
+			if (measured >= drv->states[1].target_residency_ns) {
+				d->irq_miss_streak = 0;
+				d->est_sleep_ns = 0;
+			} else if (d->irq_miss_streak > 0) {
+				d->irq_miss_streak >>= 1;
+			}
 		}
 		return;
 	}
@@ -270,20 +289,35 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 		d->calm = min_t(u32, d->calm + ((AEGIS_ONE - d->calm) >>
 						 AEGIS_CALM_UP_SHIFT),
 				AEGIS_ONE);
+		if ((s64)measured >= (debt << 1) || measured >= AEGIS_LONG_SLEEP_NS) {
+			d->irq_miss_streak = 0;
+			d->est_sleep_ns = 0;
+		} else {
+			d->irq_miss_streak >>= 1;
+			if (d->est_sleep_ns)
+				d->est_sleep_ns = (d->est_sleep_ns + measured) >> 1;
+		}
 	} else if ((s64)measured < (debt >> AEGIS_DEAD_SHIFT)) {
 		d->last_miss_ns = now_ns;
 		d->stats.misses++;
 		d->debt[index] = min_t(s64, debt + (debt >> 2), hi);
-
-		if (d->deep_affinity)
-			d->calm = max_t(u32, d->calm - (d->calm >> 3), AEGIS_ONE >> 1);
-		else
-			d->calm = max_t(u32, d->calm - (d->calm >> 2), AEGIS_ONE >> 2);
+		d->est_sleep_ns = d->est_sleep_ns ?
+			((d->est_sleep_ns * 3 + measured) >> 2) : measured;
+		if (d->irq_miss_streak < 8)
+			d->irq_miss_streak++;
+		d->deep_affinity = false;
+		d->calm = max_t(u32, d->calm - (d->calm >> 2), AEGIS_ONE >> 2);
 	} else {
 		next = debt + (debt >> AEGIS_DEBT_GROW_SHIFT);
 		d->debt[index] = min_t(s64, next, hi);
 		if (d->debt[index] > lo && !d->last_miss_ns)
 			d->last_miss_ns = now_ns;
+		d->est_sleep_ns = d->est_sleep_ns ?
+			((d->est_sleep_ns * 3 + measured) >> 2) : measured;
+		if (d->irq_miss_streak < 8)
+			d->irq_miss_streak++;
+		if (d->irq_miss_streak >= 3)
+			d->deep_affinity = false;
 		d->stats.misses++;
 	}
 }
