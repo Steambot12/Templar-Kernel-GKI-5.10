@@ -1254,6 +1254,15 @@ static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
 	    (pse->load.weight <= se->load.weight))
 		return false;
 
+	if (entity_is_task(se) && entity_is_task(pse)) {
+		struct task_struct *curr_p = task_of(se);
+		struct task_struct *wake_p = task_of(pse);
+
+		if ((uclamp_boosted(curr_p) || uclamp_latency_sensitive(curr_p)) &&
+		    !uclamp_boosted(wake_p) && !uclamp_latency_sensitive(wake_p))
+			return false;
+	}
+
 	if (!entity_eligible(cfs_rq, pse))
 		return false;
 
@@ -5255,7 +5264,8 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 		vslice /= 2;
 #ifdef CONFIG_SCHED_BORE
 	else if (static_branch_likely(&sched_bore_key) &&
-		 !(entity_is_task(se) && task_of(se)->futex_waiting))
+		 !(entity_is_task(se) &&
+		   (task_of(se)->futex_waiting || se->burst_score)))
 		vslice /= 2;
 #endif /* CONFIG_SCHED_BORE */
 
@@ -8039,11 +8049,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 
 		/*
-		 * Short-circuit to idle prev_cpu only if it is in the most
-		 * energy-efficient performance domain (min_pd), if the task cannot
-		 * run on min_pd, or if it exceeds min_pd capacity. Otherwise let
-		 * EAS evaluate energy savings to avoid pinning light tasks on
-		 * Big/Prime cores.
+		 * Short-circuit to idle prev_cpu when it is in min_pd, when the
+		 * task cannot run on/fit min_pd, or when the task carries
+		 * meaningful active utilization (>= 25% of min_pd capacity) so
+		 * game/render threads keep cache locality instead of bouncing
+		 * down to LITTLE and back. Truly light/background tasks still
+		 * go through EAS packing onto min_pd.
 		 */
 		if (!uclamp_boosted(p) && available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
@@ -8053,7 +8064,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 			if (cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd)) ||
 			    min_cpu >= nr_cpu_ids ||
-			    !task_fits_cpu(p, min_cpu)) {
+			    !task_fits_cpu(p, min_cpu) ||
+			    task_util_est(p) >= (min_cap >> 2)) {
 				rcu_read_unlock();
 				return prev_cpu;
 			}
