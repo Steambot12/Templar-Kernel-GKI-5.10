@@ -90,6 +90,13 @@ static inline void call_rcu_hurry(struct rcu_head *head, rcu_callback_t func)
 	call_rcu(head, func);
 }
 #endif
+#ifndef CONFIG_TINY_RCU
+void rcu_async_hurry(void);
+void rcu_async_relax(void);
+#else
+static inline void rcu_async_hurry(void) { }
+static inline void rcu_async_relax(void) { }
+#endif
 
 /* Internal to kernel */
 void rcu_init(void);
