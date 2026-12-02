@@ -25,16 +25,15 @@
  * is not portable. No input/i2c/spi nodes -- those break wake-on-touch.
  * No modem keep-alive (mtk_md, mtk_md_wl) -- the 5G modem requires the
  * link to stay up through idle; blocking it drops the data connection.
- * WLAN scan and multicast locks (wlan_scan_wl, WifiMulticast) remain
- * unblocked to prevent off-channel dwell timeouts and connection stalls.
+ * WLAN scan/multicast locks (wlan_scan_wl, WifiMulticast) and BT transport
+ * audio locks (*.qcom,qup_uart, hal_bluetooth_lock, bluetooth_timer,
+ * btsdio_wl) remain unblocked to prevent screen-off A2DP/SCO audio
+ * crackling and connection stalls.
  * Per-device offenders go in the runtime sysfs 'wakelock_blocker' node.
- *
- * btsdio_wl   : QCOM/MTK BT controller idle poll (BT stays paired)
  */
 #define LIST_WL_DEFAULT \
 	"DIAG_WS;" \
-	"a600000.ssusb;998000.qcom,qup_uart;894000.qcom,qup_uart;hal_bluetooth_lock;bluetooth_timer;" \
-	"btsdio_wl;" \
+	"a600000.ssusb;" \
 	"qcom_vad_wakelock;qcom-vad;" \
 	"mi_connect;mi_link;MiSmartHub;MiShare;AnalyticsCore;CloudService;FindDevice"
 /*

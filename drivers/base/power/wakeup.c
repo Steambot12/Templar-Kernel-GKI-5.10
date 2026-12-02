@@ -641,10 +641,6 @@ static bool wl_blocker_listed(struct wakeup_source *ws)
 	if (length < 1 || (size_t)length + 3 > sizeof(needle))
 		return false;	/* over-long name: fail safe, do not block */
 
-	/* Suppress Qualcomm QUP UART Bluetooth idle poll locks across all SoC addresses */
-	if (strstr(ws->name, ".qcom,qup_uart") != NULL)
-		return true;
-
 	scnprintf(needle, sizeof(needle), ";%s;", ws->name);
 
 	return strstr(list_wl_search, needle) != NULL;
