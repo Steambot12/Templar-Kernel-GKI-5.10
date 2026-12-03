@@ -2828,7 +2828,7 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 	unsigned long node_mem_total;
 	struct sysinfo i;
 
-	if (!sysctl_workingset_protection) {
+	if (!sysctl_workingset_protection || sc->priority <= DEF_PRIORITY - 2) {
 		sc->anon_below_min = 0;
 		sc->clean_below_low = 0;
 		sc->clean_below_min = 0;
