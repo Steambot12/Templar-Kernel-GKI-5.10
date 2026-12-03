@@ -17,7 +17,8 @@ struct zcomp_strm {
 
 /* dynamic per-device compression frontend */
 struct zcomp {
-	struct zcomp_strm __percpu *stream;
+	struct zcomp_strm __percpu *read_stream;
+	struct zcomp_strm __percpu *write_stream;
 	const char *name;
 	struct hlist_node node;
 };
@@ -30,8 +31,11 @@ bool zcomp_available_algorithm(const char *comp);
 struct zcomp *zcomp_create(const char *comp);
 void zcomp_destroy(struct zcomp *comp);
 
-struct zcomp_strm *zcomp_stream_get(struct zcomp *comp);
-void zcomp_stream_put(struct zcomp *comp);
+struct zcomp_strm *zcomp_read_stream_get(struct zcomp *comp);
+void zcomp_read_stream_put(struct zcomp *comp);
+
+struct zcomp_strm *zcomp_write_stream_get(struct zcomp *comp);
+void zcomp_write_stream_put(struct zcomp *comp);
 
 int zcomp_compress(struct zcomp_strm *zstrm,
 		const void *src, unsigned int *dst_len);

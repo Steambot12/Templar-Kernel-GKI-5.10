@@ -39,24 +39,28 @@ static void zcomp_strm_free(struct zcomp_strm *zstrm)
 {
 	if (!IS_ERR_OR_NULL(zstrm->tfm))
 		crypto_free_comp(zstrm->tfm);
-	free_pages((unsigned long)zstrm->buffer, 1);
+	if (zstrm->buffer)
+		free_pages((unsigned long)zstrm->buffer, 1);
 	zstrm->tfm = NULL;
 	zstrm->buffer = NULL;
 }
 
 /*
  * Initialize zcomp_strm structure with ->tfm initialized by backend, and
- * ->buffer. Return a negative value on error.
+ * ->buffer (when allocating a write stream). Return a negative value on error.
  */
-static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp)
+static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp,
+			   bool alloc_buf)
 {
 	zstrm->tfm = crypto_alloc_comp(comp->name, 0, 0);
 	/*
-	 * allocate 2 pages. 1 for compressed data, plus 1 extra for the
-	 * case when compressed size is larger than the original one
+	 * Write streams allocate 2 pages: 1 for compressed data, plus 1 extra
+	 * for the case when compressed size is larger than the original one.
+	 * Read streams decompress directly into the target page.
 	 */
-	zstrm->buffer = (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 1);
-	if (IS_ERR_OR_NULL(zstrm->tfm) || !zstrm->buffer) {
+	zstrm->buffer = alloc_buf ?
+		(void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 1) : NULL;
+	if (IS_ERR_OR_NULL(zstrm->tfm) || (alloc_buf && !zstrm->buffer)) {
 		zcomp_strm_free(zstrm);
 		return -ENOMEM;
 	}
@@ -105,15 +109,26 @@ ssize_t zcomp_available_show(const char *comp, char *buf)
 	return sz;
 }
 
-struct zcomp_strm *zcomp_stream_get(struct zcomp *comp)
+struct zcomp_strm *zcomp_read_stream_get(struct zcomp *comp)
 {
-	local_lock(&comp->stream->lock);
-	return this_cpu_ptr(comp->stream);
+	local_lock(&comp->read_stream->lock);
+	return this_cpu_ptr(comp->read_stream);
 }
 
-void zcomp_stream_put(struct zcomp *comp)
+void zcomp_read_stream_put(struct zcomp *comp)
 {
-	local_unlock(&comp->stream->lock);
+	local_unlock(&comp->read_stream->lock);
+}
+
+struct zcomp_strm *zcomp_write_stream_get(struct zcomp *comp)
+{
+	local_lock(&comp->write_stream->lock);
+	return this_cpu_ptr(comp->write_stream);
+}
+
+void zcomp_write_stream_put(struct zcomp *comp)
+{
+	local_unlock(&comp->write_stream->lock);
 }
 
 int zcomp_compress(struct zcomp_strm *zstrm,
@@ -153,25 +168,33 @@ int zcomp_decompress(struct zcomp_strm *zstrm,
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-	struct zcomp_strm *zstrm;
+	struct zcomp_strm *rstrm, *wstrm;
 	int ret;
 
-	zstrm = per_cpu_ptr(comp->stream, cpu);
-	local_lock_init(&zstrm->lock);
+	rstrm = per_cpu_ptr(comp->read_stream, cpu);
+	local_lock_init(&rstrm->lock);
+	ret = zcomp_strm_init(rstrm, comp, false);
+	if (ret) {
+		pr_err("Can't allocate a decompression stream\n");
+		return ret;
+	}
 
-	ret = zcomp_strm_init(zstrm, comp);
-	if (ret)
+	wstrm = per_cpu_ptr(comp->write_stream, cpu);
+	local_lock_init(&wstrm->lock);
+	ret = zcomp_strm_init(wstrm, comp, true);
+	if (ret) {
+		zcomp_strm_free(rstrm);
 		pr_err("Can't allocate a compression stream\n");
+	}
 	return ret;
 }
 
 int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node)
 {
 	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-	struct zcomp_strm *zstrm;
 
-	zstrm = per_cpu_ptr(comp->stream, cpu);
-	zcomp_strm_free(zstrm);
+	zcomp_strm_free(per_cpu_ptr(comp->read_stream, cpu));
+	zcomp_strm_free(per_cpu_ptr(comp->write_stream, cpu));
 	return 0;
 }
 
@@ -179,9 +202,15 @@ static int zcomp_init(struct zcomp *comp)
 {
 	int ret;
 
-	comp->stream = alloc_percpu(struct zcomp_strm);
-	if (!comp->stream)
+	comp->read_stream = alloc_percpu(struct zcomp_strm);
+	if (!comp->read_stream)
 		return -ENOMEM;
+
+	comp->write_stream = alloc_percpu(struct zcomp_strm);
+	if (!comp->write_stream) {
+		ret = -ENOMEM;
+		goto free_read;
+	}
 
 	ret = cpuhp_state_add_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
 	if (ret < 0)
@@ -189,14 +218,17 @@ static int zcomp_init(struct zcomp *comp)
 	return 0;
 
 cleanup:
-	free_percpu(comp->stream);
+	free_percpu(comp->write_stream);
+free_read:
+	free_percpu(comp->read_stream);
 	return ret;
 }
 
 void zcomp_destroy(struct zcomp *comp)
 {
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
-	free_percpu(comp->stream);
+	free_percpu(comp->write_stream);
+	free_percpu(comp->read_stream);
 	kfree(comp);
 }
 

@@ -1187,13 +1187,13 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 		return 0;
 
 	/* Decompress the current object into the scratch page. */
-	zstrm = zcomp_stream_get(zram->comps[cur_prio]);
+	zstrm = zcomp_read_stream_get(zram->comps[cur_prio]);
 	src = zs_map_object(zram->mem_pool, handle_old, ZS_MM_RO);
 	dst = kmap_atomic(page);
 	ret = zcomp_decompress(zstrm, src, comp_len_old, dst);
 	kunmap_atomic(dst);
 	zs_unmap_object(zram->mem_pool, handle_old);
-	zcomp_stream_put(zram->comps[cur_prio]);
+	zcomp_read_stream_put(zram->comps[cur_prio]);
 	if (ret)
 		return ret;
 
@@ -1203,11 +1203,11 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 		if (!zram->comps[prio])
 			continue;
 
-		zstrm = zcomp_stream_get(zram->comps[prio]);
+		zstrm = zcomp_write_stream_get(zram->comps[prio]);
 		src = kmap_atomic(page);
 		ret = zcomp_compress(zstrm, src, &comp_len_new);
 		kunmap_atomic(src);
-		zcomp_stream_put(zram->comps[prio]);
+		zcomp_write_stream_put(zram->comps[prio]);
 		if (ret)
 			continue;
 
@@ -1226,12 +1226,12 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 		return 0;
 
 	/* Re-run the winning algorithm and store the smaller object. */
-	zstrm = zcomp_stream_get(zram->comps[best_prio]);
+	zstrm = zcomp_write_stream_get(zram->comps[best_prio]);
 	src = kmap_atomic(page);
 	ret = zcomp_compress(zstrm, src, &comp_len_new);
 	kunmap_atomic(src);
 	if (ret || comp_len_new > best_len) {
-		zcomp_stream_put(zram->comps[best_prio]);
+		zcomp_write_stream_put(zram->comps[best_prio]);
 		return 0;
 	}
 
@@ -1239,14 +1239,14 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 			__GFP_KSWAPD_RECLAIM | __GFP_NOWARN |
 			__GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
 	if (!handle_new) {
-		zcomp_stream_put(zram->comps[best_prio]);
+		zcomp_write_stream_put(zram->comps[best_prio]);
 		return 0;
 	}
 
 	dst = zs_map_object(zram->mem_pool, handle_new, ZS_MM_WO);
 	memcpy(dst, zstrm->buffer, comp_len_new);
 	zs_unmap_object(zram->mem_pool, handle_new);
-	zcomp_stream_put(zram->comps[best_prio]);
+	zcomp_write_stream_put(zram->comps[best_prio]);
 
 	zs_free(zram->mem_pool, handle_old);
 	atomic64_sub(comp_len_old, &zram->stats.compr_data_size);
@@ -1570,7 +1570,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 	size = zram_get_obj_size(zram, index);
 
 	if (size != PAGE_SIZE)
-		zstrm = zcomp_stream_get(zram->comps[zram_get_priority(zram, index)]);
+		zstrm = zcomp_read_stream_get(zram->comps[zram_get_priority(zram, index)]);
 
 	src = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
 	if (size == PAGE_SIZE) {
@@ -1582,7 +1582,7 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 		dst = kmap_atomic(page);
 		ret = zcomp_decompress(zstrm, src, size, dst);
 		kunmap_atomic(dst);
-		zcomp_stream_put(zram->comps[zram_get_priority(zram, index)]);
+		zcomp_read_stream_put(zram->comps[zram_get_priority(zram, index)]);
 	}
 	zs_unmap_object(zram->mem_pool, handle);
 	zram_slot_unlock(zram, index);
@@ -1651,13 +1651,13 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 	kunmap_atomic(mem);
 
 compress_again:
-	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
+	zstrm = zcomp_write_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
 	src = kmap_atomic(page);
 	ret = zcomp_compress(zstrm, src, &comp_len);
 	kunmap_atomic(src);
 
 	if (unlikely(ret)) {
-		zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+		zcomp_write_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
 		pr_err("Compression failed! err=%d\n", ret);
 		zs_free(zram->mem_pool, handle);
 		return ret;
@@ -1687,7 +1687,7 @@ compress_again:
 				__GFP_CMA);
 	}
 	if (!handle) {
-		zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+		zcomp_write_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
 		atomic64_inc(&zram->stats.writestall);
 		handle = zs_malloc(zram->mem_pool, comp_len,
 				GFP_NOIO | __GFP_HIGHMEM |
@@ -1701,7 +1701,7 @@ compress_again:
 	update_used_max(zram, alloced_pages);
 
 	if (zram->limit_pages && alloced_pages > zram->limit_pages) {
-		zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+		zcomp_write_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
 		zs_free(zram->mem_pool, handle);
 		return -ENOMEM;
 	}
@@ -1715,7 +1715,7 @@ compress_again:
 	if (comp_len == PAGE_SIZE)
 		kunmap_atomic(src);
 
-	zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+	zcomp_write_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
 	zs_unmap_object(zram->mem_pool, handle);
 	atomic64_add(comp_len, &zram->stats.compr_data_size);
 out:
