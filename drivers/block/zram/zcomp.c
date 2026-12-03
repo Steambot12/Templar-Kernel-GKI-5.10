@@ -172,29 +172,36 @@ int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
 	int ret;
 
 	rstrm = per_cpu_ptr(comp->read_stream, cpu);
-	local_lock_init(&rstrm->lock);
-	ret = zcomp_strm_init(rstrm, comp, false);
-	if (ret) {
-		pr_err("Can't allocate a decompression stream\n");
-		return ret;
+	if (IS_ERR_OR_NULL(rstrm->tfm)) {
+		local_lock_init(&rstrm->lock);
+		ret = zcomp_strm_init(rstrm, comp, false);
+		if (ret) {
+			pr_err("Can't allocate a decompression stream\n");
+			return ret;
+		}
 	}
 
 	wstrm = per_cpu_ptr(comp->write_stream, cpu);
-	local_lock_init(&wstrm->lock);
-	ret = zcomp_strm_init(wstrm, comp, true);
-	if (ret) {
-		zcomp_strm_free(rstrm);
-		pr_err("Can't allocate a compression stream\n");
+	if (IS_ERR_OR_NULL(wstrm->tfm) || !wstrm->buffer) {
+		zcomp_strm_free(wstrm);
+		local_lock_init(&wstrm->lock);
+		ret = zcomp_strm_init(wstrm, comp, true);
+		if (ret) {
+			zcomp_strm_free(rstrm);
+			pr_err("Can't allocate a compression stream\n");
+			return ret;
+		}
 	}
-	return ret;
+	return 0;
 }
 
 int zcomp_cpu_dead(unsigned int cpu, struct hlist_node *node)
 {
-	struct zcomp *comp = hlist_entry(node, struct zcomp, node);
-
-	zcomp_strm_free(per_cpu_ptr(comp->read_stream, cpu));
-	zcomp_strm_free(per_cpu_ptr(comp->write_stream, cpu));
+	/*
+	 * Keep per-CPU compression/decompression streams intact across CPU
+	 * offline/suspend so wakeup (thaw_secondary_cpus) never allocates
+	 * large crypto workspaces under restricted GFP/frozen-kswapd context.
+	 */
 	return 0;
 }
 
@@ -226,7 +233,13 @@ free_read:
 
 void zcomp_destroy(struct zcomp *comp)
 {
+	unsigned int cpu;
+
 	cpuhp_state_remove_instance(CPUHP_ZCOMP_PREPARE, &comp->node);
+	for_each_possible_cpu(cpu) {
+		zcomp_strm_free(per_cpu_ptr(comp->write_stream, cpu));
+		zcomp_strm_free(per_cpu_ptr(comp->read_stream, cpu));
+	}
 	free_percpu(comp->write_stream);
 	free_percpu(comp->read_stream);
 	kfree(comp);
