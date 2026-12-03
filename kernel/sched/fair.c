@@ -8038,11 +8038,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 		/*
 		 * Short-circuit to idle prev_cpu when:
-		 * - it is on Big/Prime and the task is boosted/latency-sensitive
-		 *   or carries active utilization (>= 25% of min_pd capacity), or
-		 * - unboosted task is in min_pd or cannot run on/fit min_pd.
-		 * This keeps active game/render threads cache-warm on their
-		 * Big/Prime core instead of bouncing across clusters every frame.
+		 * - boosted task is already on Big/Prime (!in_min_pd), or
+		 * - unboosted task (including unboosted top-app threads) is in
+		 *   min_pd, cannot run on/fit min_pd, or carries >= 25% of
+		 *   min_pd capacity. Light (< 25%) top-app background/helper
+		 *   threads fall through to EAS packing onto LITTLE to avoid
+		 *   trapping light work on hot Big/Prime cores.
 		 */
 		if (available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
@@ -8050,7 +8051,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			bool in_min_pd = cpumask_test_cpu(prev_cpu,
 							  perf_domain_span(min_pd));
 
-			if (uclamp_boosted(p) || uclamp_latency_sensitive(p)) {
+			if (uclamp_boosted(p)) {
 				if (!in_min_pd) {
 					rcu_read_unlock();
 					return prev_cpu;
