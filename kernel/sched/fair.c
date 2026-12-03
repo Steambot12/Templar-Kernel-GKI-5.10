@@ -8050,8 +8050,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		    task_fits_cpu(p, prev_cpu)) {
 			bool in_min_pd = cpumask_test_cpu(prev_cpu,
 							  perf_domain_span(min_pd));
+			bool active_ls = uclamp_latency_sensitive(p) &&
+					 min_cap &&
+					 task_util_est(p) >= (min_cap >> 2);
 
-			if (uclamp_boosted(p)) {
+			if (uclamp_boosted(p) || active_ls) {
 				if (!in_min_pd) {
 					rcu_read_unlock();
 					return prev_cpu;
