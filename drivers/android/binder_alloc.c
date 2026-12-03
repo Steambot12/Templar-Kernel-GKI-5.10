@@ -322,12 +322,17 @@ out:
 }
 
 static int binder_install_buffer_pages(struct binder_alloc *alloc,
-				       void __user *start, void __user *end)
+				       struct binder_buffer *buffer,
+				       size_t size)
 {
 	struct binder_lru_page *page;
 	void __user *page_addr;
+	void __user *start, *final;
 
-	for (page_addr = start; page_addr < end; page_addr += PAGE_SIZE) {
+	start = (void __user *)((uintptr_t)buffer->user_data & PAGE_MASK);
+	final = (void __user *)PAGE_ALIGN((uintptr_t)buffer->user_data + size);
+
+	for (page_addr = start; page_addr < final; page_addr += PAGE_SIZE) {
 		size_t index;
 		int ret;
 
@@ -429,8 +434,7 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 				size_t extra_buffers_size,
 				int is_async,
 				int pid,
-				void __user **start_page_out,
-				void __user **end_page_out)
+				size_t *size_out)
 {
 	struct rb_node *n = alloc->free_buffers.rb_node;
 	struct binder_buffer *buffer;
@@ -594,8 +598,7 @@ static struct binder_buffer *binder_alloc_new_buf_locked(
 			alloc->oneway_spam_detected = false;
 		}
 	}
-	*start_page_out = start_page_addr;
-	*end_page_out = end_page_addr;
+	*size_out = size;
 	return buffer;
 }
 
@@ -623,8 +626,7 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
 					   int pid)
 {
 	struct binder_buffer *buffer, *next;
-	void __user *start_page_addr = NULL;
-	void __user *end_page_addr = NULL;
+	size_t size = 0;
 	int ret;
 
 	/* Preallocate the next buffer outside alloc->mutex */
@@ -635,15 +637,13 @@ struct binder_buffer *binder_alloc_new_buf(struct binder_alloc *alloc,
 	mutex_lock(&alloc->mutex);
 	buffer = binder_alloc_new_buf_locked(alloc, &next, data_size,
 					     offsets_size, extra_buffers_size,
-					     is_async, pid,
-					     &start_page_addr, &end_page_addr);
+					     is_async, pid, &size);
 	mutex_unlock(&alloc->mutex);
 	kfree(next);
 	if (IS_ERR(buffer))
 		return buffer;
 
-	ret = binder_install_buffer_pages(alloc, start_page_addr,
-					  end_page_addr);
+	ret = binder_install_buffer_pages(alloc, buffer, size);
 	if (ret) {
 		binder_alloc_free_buf(alloc, buffer);
 		return ERR_PTR(ret);
