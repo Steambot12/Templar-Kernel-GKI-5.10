@@ -17,25 +17,25 @@
 #define BOEFFLA_WL_BLOCKER_VERSION	"1.2.0"
 
 /*
- * Default block list. Portable across MTK/QCOM: every entry is either
- * vendor-namespaced (inert where the SoC differs) or a BT background
- * idle-poll wakelock (connectivity still works; only the high-frequency
- * firmware poll that keeps the SoC out of deep sleep is suppressed).
- * No alarmtimer/[timerfd] -- those break RTC alarms and their numbering
- * is not portable. No input/i2c/spi nodes -- those break wake-on-touch.
- * No modem keep-alive (mtk_md, mtk_md_wl) -- the 5G modem requires the
- * link to stay up through idle; blocking it drops the data connection.
- * WLAN scan/multicast locks (wlan_scan_wl, WifiMulticast) and BT transport
- * audio locks (*.qcom,qup_uart, hal_bluetooth_lock, bluetooth_timer,
- * btsdio_wl) remain unblocked to prevent screen-off A2DP/SCO audio
- * crackling and connection stalls.
- * Per-device offenders go in the runtime sysfs 'wakelock_blocker' node.
+ * Default block list. Only modem diagnostic, USB-controller and vendor
+ * telemetry locks are listed; none of them is on the audio path.
+ *
+ * DIAG_WS       : modem diagnostic idle poll
+ * a600000.ssusb : USB controller idle wakeup
+ * AnalyticsCore;CloudService;FindDevice : Xiaomi background telemetry/sync
+ *
+ * Do NOT add Bluetooth or audio transport locks here. The blocker is active
+ * by default since 5.10.275, and suppressing qup_uart / hal_bluetooth_lock /
+ * bluetooth_timer / btsdio_wl / qcom_vad underruns the A2DP/SCO stream while
+ * the screen is off. Mi Connect/Mi Link and the Mi ecosystem locks are also
+ * excluded because they carry the Xiaomi TWS connection. The runtime sysfs
+ * 'wakelock_blocker' node follows the same rule: never add a BT/audio lock.
+ * Other per-device offenders go there instead.
  */
 #define LIST_WL_DEFAULT \
 	"DIAG_WS;" \
 	"a600000.ssusb;" \
-	"qcom_vad_wakelock;qcom-vad;" \
-	"mi_connect;mi_link;MiSmartHub;MiShare;AnalyticsCore;CloudService;FindDevice"
+	"AnalyticsCore;CloudService;FindDevice"
 /*
  * fpc_ttw_wl (fingerprint touch-to-wake) was added here to silence pocket
  * wakes, but it breaks the primary screen-off wake path on in-display
