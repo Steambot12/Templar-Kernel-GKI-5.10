@@ -1133,6 +1133,17 @@ static int __hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 
 	tim = hrtimer_update_lowres(timer, tim, mode);
 
+	/*
+	 * Coalesce process-context timers for tasks that opted into a large
+	 * timer slack (for example Android background groups). Tasks without
+	 * an explicit slack keep exact deadlines, so audio and frame pacing
+	 * are not delayed.
+	 */
+	if (!delta_ns && !in_interrupt() && !rt_task(current) &&
+	    !dl_task(current) && !(mode & HRTIMER_MODE_PINNED) &&
+	    READ_ONCE(current->timer_slack_ns) >= NSEC_PER_MSEC)
+		delta_ns = current->timer_slack_ns;
+
 	hrtimer_set_expires_range_ns(timer, tim, delta_ns);
 
 	/* Switch the timer base, if necessary: */
