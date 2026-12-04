@@ -42,6 +42,7 @@
 #include <linux/sysfs.h>
 #include <linux/device.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/printk.h>
 #include "boeffla_wl_blocker.h"
 
@@ -50,6 +51,7 @@
 // Variables
 /*****************************************/
 
+static DEFINE_MUTEX(wl_blocker_lock);
 char list_wl[LENGTH_LIST_WL] = {0};
 char list_wl_default[LENGTH_LIST_WL_DEFAULT] = LIST_WL_DEFAULT;
 
@@ -64,15 +66,15 @@ extern bool wl_blocker_debug;
 
 static void build_search_string(const char *list1, const char *list2)
 {
-	/* Rebuilt in place, unlocked: a concurrent reader can match against a
-	 * mixed old/new string for one scnprintf(), but never reads out of
-	 * bounds. Not worth a lock in the wakeup path. */
+	/* Rebuilt in place under wl_blocker_lock: concurrent lockless readers
+	 * in wakeup.c still observe a NUL-terminated buffer without taking a
+	 * sleeping lock in the wakeup path. */
 	scnprintf(list_wl_search, LENGTH_LIST_WL_SEARCH, ";%s;%s;", list1, list2);
 
 	/* Either list non-empty. The old strlen(search) > 5 test measured the
 	 * delimiter-wrapped string, so a short entry (";a;;") left the blocker
 	 * off and the write silently did nothing. */
-	wl_blocker_active = list1[0] || list2[0];
+	WRITE_ONCE(wl_blocker_active, list1[0] || list2[0]);
 }
 
 
@@ -84,8 +86,13 @@ static void build_search_string(const char *list1, const char *list2)
 static ssize_t wakelock_blocker_show(struct device *dev, struct device_attribute *attr,
 			    char *buf)
 {
+	ssize_t ret;
+
+	mutex_lock(&wl_blocker_lock);
 	// return list of wakelocks to be blocked
-	return scnprintf(buf, PAGE_SIZE, "%s\n", list_wl);
+	ret = scnprintf(buf, PAGE_SIZE, "%s\n", list_wl);
+	mutex_unlock(&wl_blocker_lock);
+	return ret;
 }
 
 
@@ -100,9 +107,11 @@ static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribu
 		return -EINVAL;
 
 	// store user configured wakelock list and rebuild search string
+	mutex_lock(&wl_blocker_lock);
 	memcpy(list_wl, buf, len);
 	list_wl[len] = '\0';
 	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_lock);
 
 	return n;
 }
@@ -112,8 +121,13 @@ static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribu
 static ssize_t wakelock_blocker_default_show(struct device *dev, struct device_attribute *attr,
 			    char *buf)
 {
+	ssize_t ret;
+
+	mutex_lock(&wl_blocker_lock);
 	// return list of wakelocks to be blocked
-	return scnprintf(buf, PAGE_SIZE, "%s\n", list_wl_default);
+	ret = scnprintf(buf, PAGE_SIZE, "%s\n", list_wl_default);
+	mutex_unlock(&wl_blocker_lock);
+	return ret;
 }
 
 
@@ -128,9 +142,11 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 		return -EINVAL;
 
 	// store default, predefined wakelock list and rebuild search string
+	mutex_lock(&wl_blocker_lock);
 	memcpy(list_wl_default, buf, len);
 	list_wl_default[len] = '\0';
 	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_lock);
 
 	return n;
 }
@@ -139,12 +155,17 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 // show debug information of driver internals
 static ssize_t debug_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
+	ssize_t ret;
+
+	mutex_lock(&wl_blocker_lock);
 	// return current debug status
-	return scnprintf(buf, PAGE_SIZE,
-			 "Debug status: %d\n\nUser list: %s\nDefault list: %s\n"
-			 "Search list: %s\nActive: %d\n",
-			 wl_blocker_debug, list_wl, list_wl_default,
-			 list_wl_search, wl_blocker_active);
+	ret = scnprintf(buf, PAGE_SIZE,
+			"Debug status: %d\n\nUser list: %s\nDefault list: %s\n"
+			"Search list: %s\nActive: %d\n",
+			READ_ONCE(wl_blocker_debug), list_wl, list_wl_default,
+			list_wl_search, READ_ONCE(wl_blocker_active));
+	mutex_unlock(&wl_blocker_lock);
+	return ret;
 }
 
 
