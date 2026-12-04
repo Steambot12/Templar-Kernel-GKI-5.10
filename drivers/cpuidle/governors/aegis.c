@@ -41,7 +41,6 @@
 #define AEGIS_COLD_CALM			AEGIS_ONE
 #define AEGIS_RECOVERY_TIME_NS		(100ULL * NSEC_PER_MSEC)
 #define AEGIS_DEEP_AFFINITY_NS		(5000000000ULL)
-#define AEGIS_LONG_SLEEP_NS		(25ULL * NSEC_PER_MSEC)
 
 struct aegis_stats {
 	u64	selects;
@@ -58,6 +57,7 @@ struct aegis_cpu_data {
 	u64	last_wake_ns;
 	u64	last_miss_ns;
 	u64	est_sleep_ns;
+	u64	long_sleep_ns;
 	u8	irq_miss_streak;
 	bool	deep_affinity;
 	unsigned int headroom_millths;
@@ -67,6 +67,29 @@ struct aegis_cpu_data {
 };
 
 static DEFINE_PER_CPU(struct aegis_cpu_data, aegis_data);
+
+/*
+ * Derive the "long sleep" threshold from this SoC's idle state table and the
+ * ROM's tick rate instead of hardcoding it: a window shorter than the deepest
+ * enabled target residency can never pay for that state, and a window shorter
+ * than two ticks is dominated by tick reprogramming on any configuration.
+ */
+static u64 aegis_long_sleep_ns(struct cpuidle_driver *drv)
+{
+	u64 deepest = 0;
+	int i;
+
+	for (i = 1; i < drv->state_count && i < CPUIDLE_STATE_MAX; i++) {
+		const struct cpuidle_state *st = &drv->states[i];
+
+		if (st->flags & (CPUIDLE_FLAG_POLLING | CPUIDLE_FLAG_UNUSABLE))
+			continue;
+		if (st->target_residency_ns > deepest)
+			deepest = st->target_residency_ns;
+	}
+
+	return max_t(u64, deepest, 2 * (u64)TICK_NSEC);
+}
 
 static void aegis_reset_ledger(struct aegis_cpu_data *d,
 			       struct cpuidle_driver *drv)
@@ -154,11 +177,13 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	window_ns = window_s64 < 0 ? 0 : (u64)window_s64;
 	eff_window_ns = window_ns;
 	/*
-	 * Clamp only sub-25ms idle windows using periodic IRQ history so
-	 * genuine long standby windows always remain eligible for deep sleep.
+	 * After repeated deep-state aborts, cap the window at the measured
+	 * wakeup period: a periodic IRQ burst shorter than the timer window
+	 * would abort any deeper state anyway. The recovery timer clears the
+	 * streak, so a genuinely quiet system regains deep sleep within one
+	 * recovery window instead of paying aborted exits indefinitely.
 	 */
-	if (window_ns < AEGIS_LONG_SLEEP_NS &&
-	    d->irq_miss_streak >= 3 && d->est_sleep_ns)
+	if (d->irq_miss_streak >= 3 && d->est_sleep_ns)
 		eff_window_ns = min(window_ns, d->est_sleep_ns);
 
 	in_deep_affinity = d->deep_affinity &&
@@ -256,7 +281,7 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 	d->last_wake_ns = now_ns;
 	d->stats.residency_ns += measured;
 
-	if (index >= 1 && measured >= AEGIS_LONG_SLEEP_NS) {
+	if (index >= 1 && measured >= d->long_sleep_ns) {
 		d->deep_affinity = true;
 		d->calm = AEGIS_ONE;
 		d->est_sleep_ns = 0;
@@ -294,7 +319,7 @@ static void aegis_reflect(struct cpuidle_device *dev, int index)
 		d->calm = min_t(u32, d->calm + ((AEGIS_ONE - d->calm) >>
 						 AEGIS_CALM_UP_SHIFT),
 				AEGIS_ONE);
-		if ((s64)measured >= (debt << 1) || measured >= AEGIS_LONG_SLEEP_NS) {
+		if ((s64)measured >= (debt << 1) || measured >= d->long_sleep_ns) {
 			d->irq_miss_streak = 0;
 			d->est_sleep_ns = 0;
 		} else {
@@ -343,6 +368,7 @@ static int aegis_enable_device(struct cpuidle_driver *drv,
 	d->headroom_millths = headroom ? headroom : AEGIS_DEFAULT_HEADROOM_MILLTHS;
 
 	aegis_reset_ledger(d, drv);
+	d->long_sleep_ns = aegis_long_sleep_ns(drv);
 	d->initialized = true;
 
 	return 0;
@@ -383,6 +409,12 @@ static ssize_t stats_show(struct kobject *kobj, struct kobj_attribute *attr,
 			     s.deep_affinity);
 	len += sysfs_emit_at(buf, len, "total_residency_ms: %llu\n",
 			     s.residency_ns / NSEC_PER_MSEC);
+
+	cpu = cpumask_first(cpu_online_mask);
+	if (cpu < nr_cpu_ids)
+		len += sysfs_emit_at(buf, len, "long_sleep_us: %llu\n",
+				     per_cpu_ptr(&aegis_data, cpu)->long_sleep_ns /
+				     NSEC_PER_USEC);
 	return len;
 }
 
