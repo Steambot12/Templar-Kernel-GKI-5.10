@@ -11,6 +11,7 @@
 #include <linux/sched.h>
 #include <linux/cpu.h>
 #include <linux/crypto.h>
+#include <linux/vmalloc.h>
 
 #include "zcomp.h"
 
@@ -40,7 +41,7 @@ static void zcomp_strm_free(struct zcomp_strm *zstrm)
 	if (!IS_ERR_OR_NULL(zstrm->tfm))
 		crypto_free_comp(zstrm->tfm);
 	if (zstrm->buffer)
-		free_pages((unsigned long)zstrm->buffer, 1);
+		vfree(zstrm->buffer);
 	zstrm->tfm = NULL;
 	zstrm->buffer = NULL;
 }
@@ -57,9 +58,12 @@ static int zcomp_strm_init(struct zcomp_strm *zstrm, struct zcomp *comp,
 	 * Write streams allocate 2 pages: 1 for compressed data, plus 1 extra
 	 * for the case when compressed size is larger than the original one.
 	 * Read streams decompress directly into the target page.
+	 *
+	 * Virtually contiguous: crypto compression does not need physically
+	 * contiguous memory and order-1 allocations fail too easily on a
+	 * fragmented device.
 	 */
-	zstrm->buffer = alloc_buf ?
-		(void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 1) : NULL;
+	zstrm->buffer = alloc_buf ? vzalloc(2 * PAGE_SIZE) : NULL;
 	if (IS_ERR_OR_NULL(zstrm->tfm) || (alloc_buf && !zstrm->buffer)) {
 		zcomp_strm_free(zstrm);
 		return -ENOMEM;
