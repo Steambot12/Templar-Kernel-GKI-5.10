@@ -7994,7 +7994,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = prev_cpu, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap, min_cap = 0;
+	unsigned long max_spare_cap_ls = 0, target_cap, min_cap = 0, active_thresh = 0;
 	unsigned long cpu_cap, util, base_energy = 0;
 	bool boosted, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
@@ -8037,13 +8037,24 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 
 		/*
+		 * Keep active latency-sensitive wakeups cache-warm on Big/Prime.
+		 * While the platform is thermally throttled, require twice the
+		 * utilization so lighter wakeups pack onto LITTLE and let the
+		 * big cluster cool and recover its OPP headroom.
+		 */
+		active_thresh = min_cap >> 2;
+		if (min_cap && arch_scale_thermal_pressure(prev_cpu))
+			active_thresh = min_cap >> 1;
+
+		/*
 		 * Short-circuit to idle prev_cpu when:
 		 * - boosted task is already on Big/Prime (!in_min_pd), or
 		 * - unboosted task (including unboosted top-app threads) is in
-		 *   min_pd, cannot run on/fit min_pd, or carries >= 25% of
-		 *   min_pd capacity. Light (< 25%) top-app background/helper
-		 *   threads fall through to EAS packing onto LITTLE to avoid
-		 *   trapping light work on hot Big/Prime cores.
+		 *   min_pd, cannot run on/fit min_pd, or carries at least
+		 *   active_thresh (25% of min_pd capacity, or 50% when the
+		 *   platform is thermally throttled). Lighter top-app
+		 *   background/helper threads fall through to EAS packing onto
+		 *   LITTLE to avoid trapping light work on hot Big/Prime cores.
 		 */
 		if (available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
@@ -8051,8 +8062,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			bool in_min_pd = cpumask_test_cpu(prev_cpu,
 							  perf_domain_span(min_pd));
 			bool active_ls = uclamp_latency_sensitive(p) &&
-					 min_cap &&
-					 task_util_est(p) >= (min_cap >> 2);
+					 active_thresh &&
+					 task_util_est(p) >= active_thresh;
 
 			if (uclamp_boosted(p) || active_ls) {
 				if (!in_min_pd) {
@@ -8065,7 +8076,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 				if (in_min_pd || min_cpu >= nr_cpu_ids ||
 				    !task_fits_cpu(p, min_cpu) ||
-				    task_util_est(p) >= (min_cap >> 2)) {
+				    task_util_est(p) >= active_thresh) {
 					rcu_read_unlock();
 					return prev_cpu;
 				}
@@ -8104,8 +8115,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	boosted = uclamp_boosted(p);
 	{
 		bool prefer_high_cap = boosted ||
-			(latency_sensitive && min_cap &&
-			 task_util_est(p) >= (min_cap >> 2));
+			(latency_sensitive && active_thresh &&
+			 task_util_est(p) >= active_thresh);
 
 		target_cap = prefer_high_cap ? 0 : ULONG_MAX;
 
