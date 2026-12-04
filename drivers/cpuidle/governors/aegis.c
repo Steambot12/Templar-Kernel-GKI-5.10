@@ -223,7 +223,15 @@ static int aegis_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 				      (s64)st->target_residency_ns * 3 / 2);
 		}
 
-		if ((s64)eff_window_ns < pay)
+		/*
+		 * A state only pays if the window covers both its residency and
+		 * the wake-up cost. Without this, an ANY latency QoS lets a
+		 * deep, high-exit-latency state win on a window that barely
+		 * covers its target residency, and the delayed wakeup shows up
+		 * as audio or frame-pacing jitter.
+		 */
+		if ((s64)eff_window_ns <
+		    pay + (s64)st->exit_latency_ns)
 			continue;
 
 		idx = i;
