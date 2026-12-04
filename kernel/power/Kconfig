@@ -32,6 +32,21 @@ config SUSPEND_SKIP_SYNC
 	  This setting changes the default for the run-tim switch. Say Y
 	  to change the default to disable the kernel sys_sync().
 
+config PM_SLEEP_PREFER_DEEP
+	bool "Prefer deep system suspend when the platform supports it"
+	depends on SUSPEND
+	help
+	  Select deep suspend at boot whenever the platform advertises it,
+	  even if the bootloader requested suspend-to-idle.  Some boot
+	  images ship mem_sleep_default=s2idle, which keeps the SoC out of
+	  platform power collapse and makes screen-off idle drain battery.
+
+	  Userspace can still switch modes at run time through
+	  /sys/power/mem_sleep.
+
+	  Say N unless your boot image asks for s2idle while the platform
+	  implements deep suspend.
+
 config HIBERNATE_CALLBACKS
 	bool
 

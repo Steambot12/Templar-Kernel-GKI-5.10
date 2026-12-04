@@ -18,6 +18,7 @@
 #include <linux/gfp.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/kconfig.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
@@ -214,7 +215,16 @@ void suspend_set_ops(const struct platform_suspend_ops *ops)
 	}
 	if (valid_state(PM_SUSPEND_MEM)) {
 		mem_sleep_states[PM_SUSPEND_MEM] = mem_sleep_labels[PM_SUSPEND_MEM];
-		if (mem_sleep_default >= PM_SUSPEND_MEM)
+		/*
+		 * Some boot images pass mem_sleep_default=s2idle even though
+		 * the platform implements deep suspend.  With
+		 * CONFIG_PM_SLEEP_PREFER_DEEP, upgrade that initial choice so
+		 * the SoC can power-collapse; userspace can still switch to
+		 * s2idle at run time through /sys/power/mem_sleep.
+		 */
+		if (mem_sleep_default >= PM_SUSPEND_MEM ||
+		    (IS_ENABLED(CONFIG_PM_SLEEP_PREFER_DEEP) &&
+		     mem_sleep_current == PM_SUSPEND_TO_IDLE))
 			mem_sleep_current = PM_SUSPEND_MEM;
 	}
 
