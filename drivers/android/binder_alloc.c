@@ -1065,6 +1065,7 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 	uintptr_t page_addr;
 	size_t index;
 	struct vm_area_struct *vma;
+	struct page *installed_page;
 
 	alloc = page->alloc;
 	if (!mutex_trylock(&alloc->mutex))
@@ -1100,8 +1101,9 @@ enum lru_status binder_alloc_free_page(struct list_head *item,
 
 	trace_binder_unmap_kernel_start(alloc, index);
 
-	__free_page(page->page_ptr);
-	page->page_ptr = NULL;
+	installed_page = binder_get_installed_page(page);
+	binder_set_installed_page(page, NULL);
+	__free_page(installed_page);
 
 	trace_binder_unmap_kernel_end(alloc, index);
 
