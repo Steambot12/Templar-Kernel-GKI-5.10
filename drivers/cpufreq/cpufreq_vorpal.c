@@ -220,7 +220,14 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 /* Depth ramps in over ~2.5 120 fps frames on cooling entry */
 #define RFX_G_COOL_RAMP_NS		(20 * NSEC_PER_MSEC)
 
-/* Gaming performance lock: hold the thermal ceiling while the game is active */
+/*
+ * Gaming performance lock: hold the frequency at the sustained cluster cap
+ * while the game is active, instead of following per-frame demand. The lock
+ * target is the sustained cap, not the raw ceiling: it removes the internal
+ * demand caps that made the OPP wobble with character movement, while still
+ * de-rating progressively with sustained thermal load. fceil (the vendor
+ * thermal clamp) stays the hard upper bound.
+ */
 #define RFX_G_LOCK_DEMAND_PCT		10
 #define RFX_G_LOCK_INPUT_MS		1000
 #define RFX_G_LOCK_HOLD_NS		(1000 * NSEC_PER_MSEC)
@@ -1076,18 +1083,14 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 
 		/*
 		 * Performance lock: while the game is active, hold every cluster
-		 * at the effective ceiling instead of following per-frame demand.
-		 * fceil still tracks the vendor thermal clamp, so this never
-		 * exceeds the cooling limit; it only removes the internal demand
-		 * caps that made the OPP wobble with character movement.
+		 * at its sustained cap instead of following per-frame demand.
+		 * Applied after the thermal accumulator below, so the lock
+		 * target de-rates progressively while the SoC heats up and
+		 * eases back when it cools down.
 		 */
 		if (demand_pct >= RFX_G_LOCK_DEMAND_PCT ||
 		    rfx_is_touch_active(time, RFX_G_LOCK_INPUT_MS))
 			p->lock_hold_end_ns = time + RFX_G_LOCK_HOLD_NS;
-		if (p->lock_hold_end_ns && time < p->lock_hold_end_ns) {
-			freq = fceil;
-			goto resolve_freq;
-		}
 
 		/*
 		 * Leaky-bucket thermal energy accumulator:
@@ -1235,6 +1238,17 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 				fl -= (fl - steady) * depth / 100;
 			if (warmup_fl > steady)
 				warmup_fl -= (warmup_fl - steady) * depth / 100;
+		}
+
+		/*
+		 * Performance lock target: while the lock holds, every cluster
+		 * targets its sustained cap instead of per-frame demand. Applied
+		 * here, after the thermal accumulator, so the cap de-rates as the
+		 * SoC heats up and the floors/burst bonuses never fight it.
+		 */
+		if (p->lock_hold_end_ns && time < p->lock_hold_end_ns) {
+			freq = rfx_effective_cap(p, fceil, demand_pct, depth, time);
+			goto resolve_freq;
 		}
 
 		/* Calculate unified effective cluster cap across thermal and burst policies */
@@ -2736,6 +2750,19 @@ static void __init rfx_selfcheck(void)
 	WARN_ON(rfx_cool_scale(96, 86, 50) != 91);
 	WARN_ON(rfx_cool_scale(96, 86, 100) != 86);
 	WARN_ON(rfx_cool_scale(74, 74, 30) != 74);
+
+	/*
+	 * Performance lock targets (rfx_effective_cap at zero accumulator):
+	 * little holds the 76% sustained cap, prime the 52% resting cap below
+	 * the warmup trigger and the 74% sustained cap above it.
+	 */
+	memset(&p, 0, sizeof(p));
+	p.is_little = true;
+	WARN_ON(rfx_effective_cap(&p, 1000, 40, 0, t) != 760);
+	p.is_little = false;
+	p.is_prime = true;
+	WARN_ON(rfx_effective_cap(&p, 1000, 20, 0, t) != 520);
+	WARN_ON(rfx_effective_cap(&p, 1000, 60, 0, t) != 740);
 
 	memset(&p, 0, sizeof(p));
 	WARN_ON(rfx_burst_heat_scale(&p, 96, 86) != 96);
