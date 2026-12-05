@@ -235,15 +235,17 @@ config CPU_FREQ_GOV_SCHEDUTIL
 config CPU_FREQ_GOV_VORPAL
 	bool "'vorpal' cpufreq policy governor"
 	default y
-	depends on CPU_FREQ && SMP && CPU_FREQ_GOV_SCHEDUTIL
+	depends on CPU_FREQ && SMP && CPU_FREQ_GOV_SCHEDUTIL && POWER_SUPPLY
 	select CPU_FREQ_GOV_ATTR_SET
 	select IRQ_WORK
 	help
-	  Vorpal CPUFreq Governor v2.3 (GKI 5.10).
+	  Vorpal CPUFreq Governor v2.4 (GKI 5.10).
 	  Schedutil-derived governor with dual-profile gaming/daily modes,
-	  tri-cluster awareness, adaptive UI frame pacing, and proactive thermal pacing
-	  driven by the cpufreq cooling device's thermal pressure
-	  (CONFIG_CPU_FREQ_THERMAL).
+	  multi-cluster awareness, Energy Model efficiency-knee calibration,
+	  adaptive UI frame pacing, thermal pacing driven by the cpufreq
+	  cooling device's thermal pressure (CONFIG_CPU_FREQ_THERMAL), and
+	  battery-temperature feedback that keeps the gaming ceiling at the
+	  configured surface target.
 	  If in doubt, say Y.
 
 comment "CPU frequency scaling drivers"
