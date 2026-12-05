@@ -3937,7 +3937,15 @@ static void reweight_eevdf(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	s64 vlag, vslice;
 
 	if (avruntime != se->vruntime) {
-		vlag = (s64)(avruntime - se->vruntime);
+		s64 limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
+
+		/*
+		 * Match entity_lag(): bound the lag before rescaling. BORE
+		 * reweights on every burst-penalty change, so an unbounded lag
+		 * would both amplify the vruntime jump and risk overflowing the
+		 * s64 multiply below.
+		 */
+		vlag = clamp((s64)(avruntime - se->vruntime), -limit, limit);
 		vlag = div_s64(vlag * old_weight, weight);
 		se->vruntime = avruntime - vlag;
 	}
