@@ -220,6 +220,11 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 /* Depth ramps in over ~2.5 120 fps frames on cooling entry */
 #define RFX_G_COOL_RAMP_NS		(20 * NSEC_PER_MSEC)
 
+/* Gaming performance lock: hold the thermal ceiling while the game is active */
+#define RFX_G_LOCK_DEMAND_PCT		10
+#define RFX_G_LOCK_INPUT_MS		1000
+#define RFX_G_LOCK_HOLD_NS		(1000 * NSEC_PER_MSEC)
+
 /*
  * Utilization EMA decay:
  * tau = DIVISOR * DECAY_PERIOD = 50ms (gaming) at the 250us eval cadence.
@@ -334,6 +339,7 @@ struct rfx_policy {
 	u64 descend_hold_end_ns;
 	unsigned int prev_demand_pct;
 	u64 hispeed_hold_end_ns;
+	u64 lock_hold_end_ns;
 	s64 min_sample_ns;
 	u64 sustained_high_since_ns;
 	u64 sustained_low_since_ns;
@@ -1069,6 +1075,21 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		bool touch_active = rfx_is_touch_active(time, RFX_G_TOUCH_MS_DEFAULT);
 
 		/*
+		 * Performance lock: while the game is active, hold every cluster
+		 * at the effective ceiling instead of following per-frame demand.
+		 * fceil still tracks the vendor thermal clamp, so this never
+		 * exceeds the cooling limit; it only removes the internal demand
+		 * caps that made the OPP wobble with character movement.
+		 */
+		if (demand_pct >= RFX_G_LOCK_DEMAND_PCT ||
+		    rfx_is_touch_active(time, RFX_G_LOCK_INPUT_MS))
+			p->lock_hold_end_ns = time + RFX_G_LOCK_HOLD_NS;
+		if (p->lock_hold_end_ns && time < p->lock_hold_end_ns) {
+			freq = fceil;
+			goto resolve_freq;
+		}
+
+		/*
 		 * Leaky-bucket thermal energy accumulator:
 		 * Tracks sustained load to apply progressive cap trims during
 		 * prolonged high demand.  Accumulation starts well below
@@ -1400,6 +1421,7 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 			freq = cap;
 	}
 
+resolve_freq:
 	freq = clamp(freq, fmin, fceil);
 
 	if (freq == p->cached_raw_freq && !p->need_freq_update)
@@ -2076,6 +2098,7 @@ static void rfx_reset_policy_locked(struct rfx_policy *p)
 	p->ceil_fall_ns = 0;
 	p->ceil_fall_ref_ns = 0;
 	p->hispeed_hold_end_ns = 0;
+	p->lock_hold_end_ns = 0;
 	p->sustained_high_since_ns = 0;
 	p->sustained_low_since_ns = 0;
 	p->thermal_energy_acc = 0;
@@ -2951,6 +2974,8 @@ static int __init vorpal_gov_init(void)
 	BUILD_BUG_ON(RFX_G_COOL_PRIME_CAP_PCT > 100);
 	BUILD_BUG_ON(RFX_G_COOL_PRIME_CAP_PCT <= RFX_G_PRIME_FLOOR_PCT);
 	BUILD_BUG_ON(!RFX_G_COOL_RAMP_NS);
+	BUILD_BUG_ON(!RFX_G_LOCK_DEMAND_PCT || RFX_G_LOCK_DEMAND_PCT >= 100);
+	BUILD_BUG_ON(!RFX_G_LOCK_INPUT_MS || !RFX_G_LOCK_HOLD_NS);
 	BUILD_BUG_ON(RFX_HEADROOM_DAILY_GATE_LITTLE >= 100);
 	BUILD_BUG_ON(RFX_HEADROOM_DAILY_GATE_BIG >= 100);
 	BUILD_BUG_ON(RFX_HEADROOM_GAMING_GATE >= 100);
