@@ -10,7 +10,7 @@
 /*
  * One event per committed frequency change. demand/fceil are percentages of
  * capacity / the effective ceiling as the governor saw them at the decision;
- * gaming is the gaming_mode level (0 daily, 1/2 gaming tiers).
+ * gaming is the gaming_mode level (0 daily, 1 gaming).
  */
 TRACE_EVENT(vorpal,
 	TP_PROTO(unsigned int cpu, int gaming, unsigned int freq,
