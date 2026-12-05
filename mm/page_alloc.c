@@ -3416,7 +3416,7 @@ static void free_unref_page_commit(struct page *page, unsigned long pfn)
 			&this_cpu_ptr(pcp_tune_states)[zone_idx(zone)];
 
 		if (!percpu_pagelist_fraction && batch > 0 &&
-		    !pcp_zone_healthy(zone)) {
+		    pcp->count >= batch * 4 && !pcp_zone_healthy(zone)) {
 			high = min(high, batch * 4);
 			st->alloc_factor = 0;
 		}
