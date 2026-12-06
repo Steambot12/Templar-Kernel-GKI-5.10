@@ -30,7 +30,7 @@
 
 #include "internal.h"
 
-static pud_t *get_old_pud(struct mm_struct *mm, unsigned long addr)
+static pud_t *get_old_pud(struct vm_area_struct *vma, unsigned long addr)
 {
 	pgd_t *pgd;
 	p4d_t *p4d;
@@ -57,7 +57,7 @@ static pmd_t *get_old_pmd(struct vm_area_struct *vma, unsigned long addr)
 	pud_t *pud;
 	pmd_t *pmd;
 
-	pud = get_old_pud(mm, addr);
+	pud = get_old_pud(vma, addr);
 	if (!pud)
 		return NULL;
 
@@ -505,7 +505,7 @@ unsigned long move_page_tables(struct vm_area_struct *vma,
 		if (IS_ENABLED(CONFIG_HAVE_MOVE_PUD) && extent == PUD_SIZE) {
 			pud_t *old_pud, *new_pud;
 
-			old_pud = get_old_pud(vma->vm_mm, old_addr);
+			old_pud = get_old_pud(vma, old_addr);
 			if (!old_pud)
 				continue;
 			new_pud = alloc_new_pud(vma->vm_mm, vma, new_addr);

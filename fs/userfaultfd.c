@@ -1475,8 +1475,9 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 		struct userfaultfd_ctx *cur_uffd_ctx =
 				rcu_dereference_protected(vma->vm_userfaultfd_ctx.ctx,
 							  lockdep_is_held(&mm->mmap_lock));
-		const bool any_mode_removed = vma->vm_flags &
-			(VM_UFFD_MISSING | VM_UFFD_WP) & ~vm_flags;
+		const bool any_mode_removed =
+			vma->vm_flags & __VM_UFFD_FLAGS & ~vm_flags;
+
 		cond_resched();
 
 		BUG_ON(!vma_can_userfault(vma, vm_flags));
@@ -1488,8 +1489,7 @@ static int userfaultfd_register(struct userfaultfd_ctx *ctx,
 		 * userfaultfd and with the right tracking mode too.
 		 */
 		if (cur_uffd_ctx == ctx &&
-		    (vma->vm_flags & (VM_UFFD_MISSING | VM_UFFD_WP)) ==
-		    vm_flags)
+		    (vma->vm_flags & __VM_UFFD_FLAGS) == vm_flags)
 			goto skip;
 
 		if (vma->vm_start > start)
