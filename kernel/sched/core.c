@@ -2899,6 +2899,9 @@ static bool ttwu_queue_wakelist(struct task_struct *p, int cpu, int wake_flags)
 {
 	bool cond = false;
 
+	if (p->sched_class == &stop_sched_class)
+		return false;
+
 	trace_android_rvh_ttwu_cond(&cond);
 
 	if ((sched_feat(TTWU_QUEUE) && ttwu_queue_cond(cpu, wake_flags)) ||
