@@ -3963,8 +3963,8 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 
 	if (se->on_rq) {
 		/* commit outstanding execution time */
+		update_curr(cfs_rq);
 		if (curr) {
-			update_curr(cfs_rq);
 			/* capture AFTER update_curr, for the RUN_TO_PARITY marker guard below */
 			old_deadline = se->deadline;
 		} else {
