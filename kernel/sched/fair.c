@@ -7996,7 +7996,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_min = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MIN) : 0;
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
-	int max_spare_cap_cpu_ls = prev_cpu, best_idle_cpu = -1;
+	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
 	unsigned long max_spare_cap_ls = 0, target_cap;
 	unsigned long cpu_cap, util, base_energy = 0;
 	bool boosted, latency_sensitive = false;
@@ -8095,12 +8095,14 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		unsigned long cur_delta, spare_cap, max_spare_cap = 0;
 		unsigned long rq_util_min, rq_util_max;
 		unsigned long util_min, util_max;
-		unsigned long base_energy_pd;
+		unsigned long base_energy_pd = 0;
 		int max_spare_cap_cpu = -1;
 
 		/* Compute the 'base' energy of the pd, without @p */
-		base_energy_pd = compute_energy(p, -1, pd);
-		base_energy += base_energy_pd;
+		if (!latency_sensitive) {
+			base_energy_pd = compute_energy(p, -1, pd);
+			base_energy += base_energy_pd;
+		}
 
 		for_each_cpu_and(cpu, perf_domain_span(pd), sched_domain_span(sd)) {
 			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
@@ -8160,21 +8162,37 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				continue;
 
 			if (idle_cpu(cpu)) {
-				cpu_cap = capacity_orig_of(cpu);
-				if (boosted && cpu_cap < target_cap)
-					continue;
-				if (!boosted && cpu_cap > target_cap)
-					continue;
-				idle = idle_get_state(cpu_rq(cpu));
-				if (idle && idle->exit_latency > min_exit_lat &&
-						cpu_cap == target_cap)
-					continue;
+				unsigned int exit_lat;
 
-				if (idle)
-					min_exit_lat = idle->exit_latency;
+				cpu_cap = capacity_orig_of(cpu);
+				idle = idle_get_state(cpu_rq(cpu));
+				exit_lat = idle ? idle->exit_latency : 0;
+
+				/*
+				 * Prioritize lowest C-state wakeup latency among
+				 * CPUs that satisfy util_fits_cpu(); break equal-
+				 * latency ties by capacity (largest for boosted,
+				 * smallest for unboosted) so deep-sleeping Prime
+				 * cores do not preempt awake/WFI Big cores or trap
+				 * light boosted helpers.
+				 */
+				if (exit_lat > min_exit_lat)
+					continue;
+				if (exit_lat == min_exit_lat) {
+					if (boosted && cpu_cap < target_cap)
+						continue;
+					if (!boosted && cpu_cap > target_cap)
+						continue;
+					if (cpu_cap == target_cap && cpu != prev_cpu &&
+					    best_idle_cpu == prev_cpu)
+						continue;
+				}
+
+				min_exit_lat = exit_lat;
 				target_cap = cpu_cap;
 				best_idle_cpu = cpu;
-			} else if (spare_cap > max_spare_cap_ls) {
+			} else if (max_spare_cap_cpu_ls < 0 ||
+				   spare_cap > max_spare_cap_ls) {
 				max_spare_cap_ls = spare_cap;
 				max_spare_cap_cpu_ls = cpu;
 			}
@@ -8193,8 +8211,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	}
 	rcu_read_unlock();
 
-	if (latency_sensitive)
-		return best_idle_cpu >= 0 ? best_idle_cpu : max_spare_cap_cpu_ls;
+	if (latency_sensitive) {
+		if (best_idle_cpu >= 0)
+			return best_idle_cpu;
+		return max_spare_cap_cpu_ls >= 0 ? max_spare_cap_cpu_ls : prev_cpu;
+	}
 
 	/*
 	 * Pick the best CPU if prev_cpu cannot be used, or if it saves at
