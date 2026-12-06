@@ -3929,11 +3929,10 @@ dequeue_load_avg(struct cfs_rq *cfs_rq, struct sched_entity *se) { }
  * Pure EEVDF, no CONFIG_SCHED_BORE dependency. Backport of mainline commit
  * eab03c23c2a1 ("sched/eevdf: Fix vruntime adjustment on reweight").
  */
-static void reweight_eevdf(struct cfs_rq *cfs_rq, struct sched_entity *se,
+static void reweight_eevdf(struct sched_entity *se, u64 avruntime,
 			   unsigned long weight)
 {
 	unsigned long old_weight = se->load.weight;	/* read BEFORE update_load_set */
-	u64 avruntime = avg_vruntime(cfs_rq);
 	s64 vlag, vslice;
 
 	if (avruntime != se->vruntime) {
@@ -3960,10 +3959,12 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 {
 	bool curr = cfs_rq->curr == se;
 	u64 old_deadline = 0;
+	u64 avruntime = 0;
 
 	if (se->on_rq) {
 		/* commit outstanding execution time */
 		update_curr(cfs_rq);
+		avruntime = avg_vruntime(cfs_rq);
 		if (curr) {
 			/* capture AFTER update_curr, for the RUN_TO_PARITY marker guard below */
 			old_deadline = se->deadline;
@@ -3975,12 +3976,12 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	}
 	dequeue_load_avg(cfs_rq, se);
 
-	if (!se->on_rq)
+	if (se->on_rq)
+		/* on-rq: rescale vruntime + deadline into the new weight domain */
+		reweight_eevdf(se, avruntime, weight);
+	else
 		/* off-rq: vlag holds stored lag (V - vruntime); rescale it directly */
 		se->vlag = div_s64(se->vlag * se->load.weight, weight);
-	else
-		/* on-rq: rescale vruntime + deadline into the new weight domain */
-		reweight_eevdf(cfs_rq, se, weight);
 
 	update_load_set(&se->load, weight);
 
