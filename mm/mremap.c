@@ -32,6 +32,7 @@
 
 static pud_t *get_old_pud(struct vm_area_struct *vma, unsigned long addr)
 {
+	struct mm_struct *mm = vma->vm_mm;
 	pgd_t *pgd;
 	p4d_t *p4d;
 	pud_t *pud;
@@ -53,7 +54,6 @@ static pud_t *get_old_pud(struct vm_area_struct *vma, unsigned long addr)
 
 static pmd_t *get_old_pmd(struct vm_area_struct *vma, unsigned long addr)
 {
-	struct mm_struct *mm = vma->vm_mm;
 	pud_t *pud;
 	pmd_t *pmd;
 
