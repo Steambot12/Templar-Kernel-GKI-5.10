@@ -117,13 +117,13 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (BORE default: 4 msec constant, units: nanoseconds)
  * (CFS  default: 1 msec * (1 + ilog(ncpus)), units: nanoseconds)
  *
- * 2ms, unscaled. NOTE: under EEVDF this knob drives no in-tree preemption
- * decision -- check_preempt_wakeup uses eligibility + deadline. It is only
- * passed to the android_rvh_check_preempt_wakeup vendor hook and shown in
- * sched_debug, so tuning it in-tree is inert unless a vendor module reads it.
+ * 0.75ms, unscaled. Paired with BORE's halved wakeup deadline window
+ * (vslice / 2 = 1ms in place_entity()), 0.75ms lets eligible newly
+ * woken tasks preempt promptly while filtering sub-0.75ms thrashing,
+ * and is passed to android_rvh_check_preempt_wakeup.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 750000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 750000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 250000UL;
 
@@ -7497,14 +7497,6 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
 	if (!this_sd)
 		return -1;
 
-	/*
-	 * BACKPORT (Linux 6.12 SIS bounding):
-	 * If the root domain is overutilized, LLC is saturated and scanning
-	 * is virtually guaranteed to fail finding an idle CPU. Skip search.
-	 */
-	if (READ_ONCE(this_rq()->rd->overutilized))
-		return -1;
-
 	if (sched_feat(SIS_PROP)) {
 		u64 avg_cost, avg_idle, span_avg;
 
@@ -8051,7 +8043,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap;
+	unsigned long max_spare_cap_ls = 0, target_cap, min_pd_cap = 0;
 	unsigned long cpu_cap, util, base_energy = 0;
 	bool boosted, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
@@ -8091,6 +8083,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				min_pd = it_pd;
 			}
 		}
+		min_pd_cap = min_cap;
 
 		/*
 		 * Short-circuit to idle prev_cpu only if it is in the most
@@ -8223,23 +8216,49 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				exit_lat = idle ? idle->exit_latency : 0;
 
 				/*
-				 * Prioritize lowest C-state wakeup latency among
-				 * CPUs that satisfy util_fits_cpu(); break equal-
-				 * latency ties by capacity (largest for boosted,
-				 * smallest for unboosted) so deep-sleeping Prime
-				 * cores do not preempt awake/WFI Big cores or trap
-				 * light boosted helpers.
+				 * Balance performance and battery for latency-
+				 * sensitive tasks:
+				 * - Boosted: never let a WFI/shallow LITTLE
+				 *   core trap a boosted task when a fitting
+				 *   Big/Prime CPU is idle. Above LITTLE, prefer
+				 *   lowest wakeup latency first (awake Big over
+				 *   deep-idle Prime), breaking ties by highest
+				 *   capacity and prev_cpu.
+				 * - Unboosted: prefer the lowest-capacity
+				 *   fitting tier first, breaking intra-tier
+				 *   ties by lowest exit latency and prev_cpu.
 				 */
-				if (exit_lat > min_exit_lat)
-					continue;
-				if (exit_lat == min_exit_lat) {
-					if (boosted && cpu_cap < target_cap)
+				if (boosted) {
+					if (best_idle_cpu >= 0) {
+						bool cur_little = (cpu_cap <= min_pd_cap);
+						bool best_little = (target_cap <= min_pd_cap);
+
+						if (cur_little && !best_little)
+							continue;
+						if (cur_little == best_little) {
+							if (exit_lat > min_exit_lat)
+								continue;
+							if (exit_lat == min_exit_lat) {
+								if (cpu_cap < target_cap)
+									continue;
+								if (cpu_cap == target_cap &&
+								    cpu != prev_cpu &&
+								    best_idle_cpu == prev_cpu)
+									continue;
+							}
+						}
+					}
+				} else {
+					if (cpu_cap > target_cap)
 						continue;
-					if (!boosted && cpu_cap > target_cap)
-						continue;
-					if (cpu_cap == target_cap && cpu != prev_cpu &&
-					    best_idle_cpu == prev_cpu)
-						continue;
+					if (cpu_cap == target_cap) {
+						if (exit_lat > min_exit_lat)
+							continue;
+						if (exit_lat == min_exit_lat &&
+						    cpu != prev_cpu &&
+						    best_idle_cpu == prev_cpu)
+							continue;
+					}
 				}
 
 				min_exit_lat = exit_lat;
