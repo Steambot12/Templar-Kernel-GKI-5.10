@@ -17,9 +17,11 @@
 #define BOEFFLA_WL_BLOCKER_VERSION	"1.2.0"
 
 /*
- * Default block list aligned with commit 3ee5d8b8bd71 ("power: wl_blocker:
- * use strcpy() in init"). Excludes a600000.ssusb and Bluetooth transport /
- * Xiaomi TWS locks to avoid screen-off/lockscreen TWS audio crackling.
+ * Default block list aligned with v2.0 / commit 3ee5d8b8bd71 ("power:
+ * wl_blocker: use strcpy() in init") while keeping USB (a600000.ssusb),
+ * Bluetooth transport (*.qcom,qup_uart, hal_bluetooth_lock, bluetooth_timer,
+ * btsdio_wl), and Xiaomi TWS/ADSP locks (mi_connect, mi_link, MiSmartHub,
+ * qcom_vad*) unblocked for glitch-free lockscreen TWS playback.
  * Per-device offenders go in the runtime sysfs 'wakelock_blocker' node.
  */
 #define LIST_WL_DEFAULT \
