@@ -3967,14 +3967,25 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 	}
 	dequeue_load_avg(cfs_rq, se);
 
-	if (se->on_rq)
+	if (se->on_rq) {
 		/* on-rq: rescale vruntime + deadline into the new weight domain */
 		reweight_eevdf(se, avruntime, weight);
-	else
-		/* off-rq: vlag holds stored lag (V - vruntime); rescale it directly */
-		se->vlag = div_s64(se->vlag * se->load.weight, weight);
+		update_load_set(&se->load, weight);
+	} else {
+		/*
+		 * off-rq: vlag holds stored lag (V - vruntime); clamp before
+		 * and after rescaling so non-sleep dequeues, BORE penalty
+		 * shifts, or cgroup moves cannot overflow s64 or escape the
+		 * 2-slice wakeup lag window.
+		 */
+		s64 limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
+		s64 vlag = clamp(se->vlag, -limit, limit);
 
-	update_load_set(&se->load, weight);
+		se->vlag = div_s64(vlag * se->load.weight, weight);
+		update_load_set(&se->load, weight);
+		limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
+		se->vlag = clamp(se->vlag, -limit, limit);
+	}
 
 	trace_android_vh_reweight_entity(se);
 #ifdef CONFIG_SMP
