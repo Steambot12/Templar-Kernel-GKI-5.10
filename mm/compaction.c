@@ -2664,7 +2664,7 @@ int sysctl_compact_memory;
  * aggressively the kernel should compact memory in the
  * background. It takes values in the range [0, 100].
  */
-unsigned int __read_mostly sysctl_compaction_proactiveness = 20;
+unsigned int __read_mostly sysctl_compaction_proactiveness;
 
 int compaction_proactiveness_sysctl_handler(struct ctl_table *table, int write,
 		void *buffer, size_t *length, loff_t *ppos)
@@ -2887,7 +2887,8 @@ static int kcompactd(void *p)
 		long timeout;
 
 		timeout = sysctl_compaction_proactiveness ?
-			msecs_to_jiffies(HPAGE_FRAG_CHECK_INTERVAL_MSEC) :
+			msecs_to_jiffies(HPAGE_FRAG_CHECK_INTERVAL_MSEC) <<
+			(proactive_defer ? COMPACT_MAX_DEFER_SHIFT : 0) :
 			MAX_SCHEDULE_TIMEOUT;
 		trace_mm_compaction_kcompactd_sleep(pgdat->node_id);
 		if (wait_event_freezable_timeout(pgdat->kcompactd_wait,
@@ -2904,19 +2905,7 @@ static int kcompactd(void *p)
 		if (should_proactive_compact_node(pgdat)) {
 			unsigned int prev_score, score;
 
-			/*
-			 * On wakeup of proactive compaction by sysctl
-			 * write, ignore the accumulated defer score.
-			 * Anyway, if the proactive compaction didn't
-			 * make any progress for the new value, it will
-			 * be further deferred by 2^COMPACT_MAX_DEFER_SHIFT
-			 * times.
-			 */
-			if (proactive_defer &&
-				!pgdat->proactive_compact_trigger) {
-				proactive_defer--;
-				continue;
-			}
+			proactive_defer = 0;
 
 			prev_score = fragmentation_score_node(pgdat);
 			proactive_compact_node(pgdat);
