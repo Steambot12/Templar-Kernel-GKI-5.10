@@ -7566,8 +7566,9 @@ static int
 select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 {
 	unsigned long task_util, util_min, util_max, best_cap = 0;
-	unsigned long fit_cap = ULONG_MAX;
 	bool prefer_small = sched_prefer_small_cpu(p);
+	bool prefer_big = !prefer_small && uclamp_boosted(p);
+	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
 	int cpu, best_cpu = -1, fit_cpu = -1;
 	struct cpumask *cpus;
 
@@ -7584,15 +7585,16 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 		if (!available_idle_cpu(cpu) && !sched_idle_cpu(cpu))
 			continue;
 		if (util_fits_cpu(task_util, util_min, util_max, cpu)) {
-			if (!prefer_small)
+			if (!prefer_small && !prefer_big)
 				return cpu;
 			/*
-			 * Keep looking for a smaller CPU that also fits. A tie
-			 * keeps the CPU found first and the scan starts at
-			 * @target, so cache affinity still wins inside a
-			 * cluster - only a genuinely oversized CPU is given up.
+			 * Stand-in for EAS (!prefer_small false): pick smallest
+			 * fitting CPU. When boosted under overutilized EAS
+			 * (prefer_big), pick the highest-capacity fitting CPU
+			 * while preserving target affinity on ties.
 			 */
-			if (cpu_cap < fit_cap) {
+			if (prefer_small ? (cpu_cap < fit_cap) :
+					   (cpu_cap > fit_cap)) {
 				fit_cap = cpu_cap;
 				fit_cpu = cpu;
 			}
@@ -8043,7 +8045,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap, min_pd_cap = 0;
+	unsigned long max_spare_cap_ls = 0, target_cap;
 	unsigned long cpu_cap, util, base_energy = 0;
 	bool boosted, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
@@ -8083,14 +8085,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				min_pd = it_pd;
 			}
 		}
-		min_pd_cap = min_cap;
 
 		/*
-		 * Short-circuit to idle prev_cpu only if it is in the most
-		 * energy-efficient performance domain (min_pd), if the task cannot
-		 * run on min_pd, or if it exceeds min_pd capacity. Otherwise let
-		 * EAS evaluate energy savings to avoid pinning light tasks on
-		 * Big/Prime cores.
+		 * Short-circuit to idle prev_cpu when it is in LITTLE (min_pd),
+		 * the task cannot fit on min_pd, or an active latency-sensitive
+		 * foreground task (>=50% of LITTLE capacity) is already warm on a
+		 * fitting Big/Prime prev_cpu so it does not bounce down and back.
 		 */
 		if (!uclamp_boosted(p) && available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
@@ -8100,7 +8100,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 			if (cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd)) ||
 			    min_cpu >= nr_cpu_ids ||
-			    !task_fits_cpu(p, min_cpu)) {
+			    !task_fits_cpu(p, min_cpu) ||
+			    (uclamp_latency_sensitive(p) &&
+			     task_util_est(p) >= (min_cap >> 1))) {
 				rcu_read_unlock();
 				return prev_cpu;
 			}
@@ -8216,49 +8218,26 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				exit_lat = idle ? idle->exit_latency : 0;
 
 				/*
-				 * Balance performance and battery for latency-
-				 * sensitive tasks:
-				 * - Boosted: never let a WFI/shallow LITTLE
-				 *   core trap a boosted task when a fitting
-				 *   Big/Prime CPU is idle. Above LITTLE, prefer
-				 *   lowest wakeup latency first (awake Big over
-				 *   deep-idle Prime), breaking ties by highest
-				 *   capacity and prev_cpu.
-				 * - Unboosted: prefer the lowest-capacity
-				 *   fitting tier first, breaking intra-tier
+				 * Capacity-first selection for latency-sensitive
+				 * idle CPUs, resetting min_exit_lat whenever
+				 * moving to a strictly preferred capacity tier:
+				 * - Boosted: prefer highest capacity (Prime >
+				 *   Big > LITTLE) so heavy/burst tasks never
+				 *   oscillate across clusters on C-state latency.
+				 * - Unboosted: prefer lowest fitting capacity to
+				 *   preserve daily battery, breaking intra-tier
 				 *   ties by lowest exit latency and prev_cpu.
 				 */
-				if (boosted) {
-					if (best_idle_cpu >= 0) {
-						bool cur_little = (cpu_cap <= min_pd_cap);
-						bool best_little = (target_cap <= min_pd_cap);
-
-						if (cur_little && !best_little)
-							continue;
-						if (cur_little == best_little) {
-							if (exit_lat > min_exit_lat)
-								continue;
-							if (exit_lat == min_exit_lat) {
-								if (cpu_cap < target_cap)
-									continue;
-								if (cpu_cap == target_cap &&
-								    cpu != prev_cpu &&
-								    best_idle_cpu == prev_cpu)
-									continue;
-							}
-						}
-					}
-				} else {
-					if (cpu_cap > target_cap)
+				if (boosted ? (cpu_cap < target_cap) :
+					      (cpu_cap > target_cap))
+					continue;
+				if (cpu_cap == target_cap) {
+					if (exit_lat > min_exit_lat)
 						continue;
-					if (cpu_cap == target_cap) {
-						if (exit_lat > min_exit_lat)
-							continue;
-						if (exit_lat == min_exit_lat &&
-						    cpu != prev_cpu &&
-						    best_idle_cpu == prev_cpu)
-							continue;
-					}
+					if (exit_lat == min_exit_lat &&
+					    cpu != prev_cpu &&
+					    best_idle_cpu == prev_cpu)
+						continue;
 				}
 
 				min_exit_lat = exit_lat;
@@ -8588,7 +8567,8 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 */
 	if (entity_eligible(cfs_rq_of(pse), pse) &&
 	    (s64)(se->deadline - pse->deadline) >
-	    (s64)calc_delta_fair(sysctl_sched_wakeup_granularity, pse)) {
+	    (uclamp_boosted(p) ? 0 :
+	     (s64)calc_delta_fair(sysctl_sched_wakeup_granularity, pse))) {
 		if (!next_buddy_marked)
 			set_next_buddy(pse);
 		goto preempt;
