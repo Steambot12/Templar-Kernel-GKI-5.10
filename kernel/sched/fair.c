@@ -1254,15 +1254,6 @@ static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
 	    (pse->load.weight <= se->load.weight))
 		return false;
 
-	if (entity_is_task(se) && entity_is_task(pse)) {
-		struct task_struct *curr_p = task_of(se);
-		struct task_struct *wake_p = task_of(pse);
-
-		if ((uclamp_boosted(curr_p) || uclamp_latency_sensitive(curr_p)) &&
-		    !uclamp_boosted(wake_p) && !uclamp_latency_sensitive(wake_p))
-			return false;
-	}
-
 	if (!entity_eligible(cfs_rq, pse))
 		return false;
 
