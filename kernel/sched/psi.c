@@ -277,7 +277,7 @@ static void get_recent_times(struct psi_group *group, int cpu,
 		 * (u32) and our reported pressure close to what's
 		 * actually happening.
 		 */
-		if (state_mask & (1 << s))
+		if ((state_mask & (1 << s)) && now > state_start)
 			times[s] += now - state_start;
 
 		delta = times[s] - groupc->times_prev[aggregator][s];
@@ -698,6 +698,9 @@ static void record_times(struct psi_group_cpu *groupc, u64 now,
 			 bool memstall_tick)
 {
 	u32 delta;
+
+	if (now <= groupc->state_start)
+		return;
 
 	delta = now - groupc->state_start;
 	groupc->state_start = now;
