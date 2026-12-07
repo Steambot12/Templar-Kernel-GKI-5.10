@@ -12320,7 +12320,8 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	rq_unpin_lock(this_rq, rf);
 
 	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
-	    !READ_ONCE(this_rq->rd->overload)) {
+	    (!READ_ONCE(this_rq->rd->overload) &&
+	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized)))) {
 
 		rcu_read_lock();
 		sd = rcu_dereference_check_sched_domain(this_rq->sd);
