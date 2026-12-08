@@ -7548,11 +7548,16 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
 }
 
 /*
- * Supply little-core bias when EAS is absent (no energy model registered).
+ * Supply little-core bias when EAS is absent (no energy model registered),
+ * or for unboosted background tasks while EAS is temporarily bypassed by
+ * rd->overutilized so they stay off Big/Prime caches during heavy bursts.
  */
-static inline bool sched_prefer_small_cpu(struct task_struct *p)
+static inline bool sched_prefer_small_cpu(struct task_struct *p, int cpu)
 {
-	return !sched_energy_enabled();
+	if (!sched_energy_enabled())
+		return true;
+
+	return !uclamp_boosted(p) && READ_ONCE(cpu_rq(cpu)->rd->overutilized);
 }
 
 /*
@@ -7564,9 +7569,12 @@ static int
 select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 {
 	unsigned long task_util, util_min, util_max, best_cap = 0;
-	bool prefer_small = sched_prefer_small_cpu(p);
+	bool prefer_small = sched_prefer_small_cpu(p, target);
 	bool prefer_big = !prefer_small && uclamp_boosted(p);
 	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
+	unsigned long big_cap_thresh =
+		(cpu_rq(target)->rd->max_cpu_capacity * 3) / 5;
+	unsigned int fit_exit_lat = UINT_MAX;
 	int cpu, best_cpu = -1, fit_cpu = -1;
 	struct cpumask *cpus;
 
@@ -7585,16 +7593,40 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 		if (util_fits_cpu(task_util, util_min, util_max, cpu)) {
 			if (!prefer_small && !prefer_big)
 				return cpu;
-			/*
-			 * Stand-in for EAS (!prefer_small false): pick smallest
-			 * fitting CPU. When boosted under overutilized EAS
-			 * (prefer_big), pick the highest-capacity fitting CPU
-			 * while preserving target affinity on ties.
-			 */
-			if (prefer_small ? (cpu_cap < fit_cap) :
-					   (cpu_cap > fit_cap)) {
-				fit_cap = cpu_cap;
-				fit_cpu = cpu;
+			if (prefer_small) {
+				if (cpu_cap < fit_cap) {
+					fit_cap = cpu_cap;
+					fit_cpu = cpu;
+				}
+			} else {
+				struct cpuidle_state *idle =
+					idle_get_state(cpu_rq(cpu));
+				unsigned int exit_lat =
+					idle ? idle->exit_latency : 0;
+				bool fit_shallow_big =
+					fit_cpu >= 0 &&
+					fit_cap > big_cap_thresh &&
+					fit_exit_lat <= 100;
+				bool cur_shallow_big =
+					cpu_cap > big_cap_thresh &&
+					exit_lat <= 100;
+
+				/*
+				 * Under overutilized EAS, prefer shallow-idle
+				 * (<=100us) Big/Prime cores over deep-sleeping
+				 * Prime or LITTLE, breaking ties by highest
+				 * capacity and lowest exit latency.
+				 */
+				if (fit_cpu < 0 ||
+				    (cur_shallow_big && !fit_shallow_big) ||
+				    ((cur_shallow_big == fit_shallow_big) &&
+				     (cpu_cap > fit_cap ||
+				      (cpu_cap == fit_cap &&
+				       exit_lat < fit_exit_lat)))) {
+					fit_cap = cpu_cap;
+					fit_exit_lat = exit_lat;
+					fit_cpu = cpu;
+				}
 			}
 			continue;
 		}
@@ -7647,7 +7679,14 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 		 * scan still starts at @target, so a correct placement is kept).
 		 * One domain walk is far cheaper than a compute_energy() sweep.
 		 */
-		if (sched_prefer_small_cpu(p)) {
+		if (sched_prefer_small_cpu(p, target) ||
+		    (sched_energy_enabled() &&
+		     READ_ONCE(cpu_rq(target)->rd->overutilized) &&
+		     uclamp_boosted(p) &&
+		     capacity_orig_of(target) <=
+			(cpu_rq(target)->rd->max_cpu_capacity * 3) / 5 &&
+		     max_t(unsigned long, task_util, util_min) >=
+			(capacity_orig_of(target) >> 2))) {
 			sd = rcu_dereference(per_cpu(sd_asym_cpucapacity, target));
 			if (sd) {
 				i = select_idle_capacity(p, sd, target);
