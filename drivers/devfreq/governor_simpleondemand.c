@@ -53,6 +53,11 @@ static int devfreq_simple_ondemand_func(struct devfreq *df,
 		stat->total_time >>= 7;
 	}
 
+	if (stat->total_time == 0) {
+		*freq = DEVFREQ_MAX_FREQ;
+		return 0;
+	}
+
 	/* Set MAX if it's busy enough */
 	if (stat->busy_time * 100 >
 	    stat->total_time * dfso_upthreshold) {
@@ -79,6 +84,22 @@ static int devfreq_simple_ondemand_func(struct devfreq *df,
 	b = div_u64(a, stat->total_time);
 	b *= 100;
 	b = div_u64(b, (dfso_upthreshold - dfso_downdifferential / 2));
+
+	/*
+	 * Damp single-poll cliff drops on active fast-polling devices
+	 * (<= 50ms, e.g. GPU/DDR/bus) while letting idle devices (< 15% load)
+	 * drop immediately to preserve standby power.
+	 */
+	if (df->profile && df->profile->polling_ms > 0 &&
+	    df->profile->polling_ms <= 50 &&
+	    b < stat->current_frequency &&
+	    stat->busy_time * 100 >= stat->total_time * 15) {
+		unsigned long floor = stat->current_frequency -
+				      (stat->current_frequency >> 2);
+
+		if (b < floor)
+			b = floor;
+	}
 	*freq = (unsigned long) b;
 
 	return 0;
