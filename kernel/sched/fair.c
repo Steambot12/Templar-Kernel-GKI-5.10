@@ -8142,8 +8142,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	target_cap = boosted ? 0 : ULONG_MAX;
 
 	for (; pd; pd = pd->next) {
-		unsigned long cur_delta, spare_cap, max_spare_cap = 0;
-		unsigned long prev_spare_cap = 0;
+		unsigned long cur_delta, spare_cap;
+		long prev_spare_cap = -1, max_spare_cap = -1;
 		unsigned long rq_util_min, rq_util_max;
 		unsigned long util_min, util_max;
 		unsigned long base_energy_pd = 0;
@@ -8200,7 +8200,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					prev_delta = compute_energy(p, prev_cpu, pd);
 					prev_delta -= base_energy_pd;
 					best_delta = min(best_delta, prev_delta);
-				} else if (spare_cap > max_spare_cap) {
+				} else if ((long)spare_cap > max_spare_cap) {
 					/*
 					 * Find the CPU with the maximum spare capacity
 					 * among the remaining CPUs in the performance
