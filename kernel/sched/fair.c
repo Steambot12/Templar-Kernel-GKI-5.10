@@ -117,12 +117,13 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (BORE default: 4 msec constant, units: nanoseconds)
  * (CFS  default: 1 msec * (1 + ilog(ncpus)), units: nanoseconds)
  *
- * 2ms, unscaled. Prevents boosted top-app pairs (UI thread, RenderThread,
- * hwuiTask) from ping-pong preempting on every binder/futex wakeup; also
- * passed to the android_rvh_check_preempt_wakeup vendor hook.
+ * 1ms, unscaled. Matches EEVDF's 1ms half-slice wakeup placement while
+ * preventing sub-ms binder/futex ping-pong between boosted top-app pairs
+ * (UI thread, RenderThread, hwuiTask); also passed to the
+ * android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 1000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 250000UL;
 
@@ -594,13 +595,11 @@ u8   __read_mostly sched_burst_penalty_offset   = 28;
 uint __read_mostly sched_burst_penalty_scale    = 1024;
 uint __read_mostly sched_burst_cache_lifetime   = 75000000;
 /*
- * 2ms sleep credit: a woken task may advance its deadline by at most one
- * 90/120Hz frame budget.  The previous 16ms cap let a background thread
- * sleep for 16ms and wake up with enough credit to preempt the foreground
- * render thread for a full frame, which showed up as periodical frame-time
- * spikes and frequency blips under BORE.
+ * 1ms sleep credit: matches wakeup granularity and caps deadline jump to
+ * roughly an eighth of a 120Hz frame so background sleepers cannot overtake
+ * active foreground render threads in equal-weight wakeup races.
  */
-uint __read_mostly sched_credit_cap_us          = 2000;
+uint __read_mostly sched_credit_cap_us          = 1000;
 
 #define BURST_INHERIT_SCAN_LIMIT 63
 
@@ -8044,9 +8043,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap;
+	unsigned long max_spare_cap_ls = 0, target_cap, min_pd_cap = 0;
 	unsigned long cpu_cap, util, base_energy = 0;
-	bool boosted, latency_sensitive = false;
+	bool boosted, active_boosted_ls = false, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
 	int cpu, best_energy_cpu = prev_cpu;
 	struct cpuidle_state *idle;
@@ -8084,6 +8083,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				min_pd = it_pd;
 			}
 		}
+		min_pd_cap = min_cap;
 
 		/*
 		 * Short-circuit to idle prev_cpu only if it is in the most
@@ -8136,6 +8136,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	latency_sensitive = uclamp_latency_sensitive(p);
 	boosted = uclamp_boosted(p);
+	active_boosted_ls = latency_sensitive && boosted &&
+			    max_t(unsigned long, task_util_est(p), p_util_min) >=
+			    (min_pd_cap >> 2);
 	target_cap = boosted ? 0 : ULONG_MAX;
 
 	for (; pd; pd = pd->next) {
@@ -8221,8 +8224,21 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				 * latency ties by capacity (largest for boosted,
 				 * smallest for unboosted) so deep-sleeping Prime
 				 * cores do not preempt awake/WFI Big cores or trap
-				 * light boosted helpers.
+				 * light boosted helpers. For active boosted
+				 * top-app tasks (>=25% LITTLE cap), keep
+				 * shallow-idle (<=100us) Big/Prime cores ahead
+				 * of WFI LITTLE regardless of PD scan order.
 				 */
+				if (active_boosted_ls && best_idle_cpu >= 0) {
+					if (target_cap > min_pd_cap &&
+					    min_exit_lat <= 100 &&
+					    cpu_cap == min_pd_cap)
+						continue;
+					if (target_cap == min_pd_cap &&
+					    cpu_cap > min_pd_cap &&
+					    exit_lat <= 100)
+						goto select_ls_idle;
+				}
 				if (exit_lat > min_exit_lat)
 					continue;
 				if (exit_lat == min_exit_lat) {
@@ -8235,6 +8251,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 						continue;
 				}
 
+select_ls_idle:
 				min_exit_lat = exit_lat;
 				target_cap = cpu_cap;
 				best_idle_cpu = cpu;
