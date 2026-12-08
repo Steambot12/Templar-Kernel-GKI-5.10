@@ -181,21 +181,6 @@ unsigned long totalreserve_pages __read_mostly;
 unsigned long totalcma_pages __read_mostly;
 
 int percpu_pagelist_fraction;
-
-#define PCP_BATCH_SCALE_MAX	4
-
-struct pcp_tune_state {
-	short free_factor;
-	unsigned short alloc_factor;
-};
-static DEFINE_PER_CPU(struct pcp_tune_state[MAX_NR_ZONES], pcp_tune_states);
-
-static inline bool pcp_zone_healthy(struct zone *zone)
-{
-	return !test_bit(ZONE_BOOSTED_WATERMARK, &zone->flags) &&
-	       zone_page_state(zone, NR_FREE_PAGES) >=
-	       (long)high_wmark_pages(zone);
-}
 gfp_t gfp_allowed_mask __read_mostly = GFP_BOOT_MASK;
 DEFINE_STATIC_KEY_FALSE(init_on_alloc);
 EXPORT_SYMBOL(init_on_alloc);
@@ -3102,34 +3087,6 @@ static struct list_head *get_populated_pcp_list(struct zone *zone,
 
 		if (list_empty(list))
 			list = NULL;
-		else if (!percpu_pagelist_fraction && likely(pcp->batch > 0)) {
-			struct pcp_tune_state *st =
-				&this_cpu_ptr(pcp_tune_states)[zone_idx(zone)];
-			int batch = READ_ONCE(pcp->batch);
-			int base_high = batch * 6;
-
-			st->free_factor >>= 1;
-			if (pcp_zone_healthy(zone)) {
-				unsigned long cpus = max_t(unsigned long,
-							   num_online_cpus(), 1UL);
-				unsigned long cap = zone_managed_pages(zone) /
-						    (cpus * 8UL);
-				int max_high = min_t(int, batch * 24,
-						     max_t(int, base_high, (int)cap));
-
-				if (st->alloc_factor < 16)
-					st->alloc_factor++;
-				if (st->alloc_factor >= 4 &&
-				    READ_ONCE(pcp->high) < max_high)
-					WRITE_ONCE(pcp->high,
-						   min(READ_ONCE(pcp->high) + batch * 2,
-						       max_high));
-			} else {
-				st->alloc_factor = 0;
-				if (READ_ONCE(pcp->high) > base_high)
-					WRITE_ONCE(pcp->high, base_high);
-			}
-		}
 	}
 	return list;
 }
@@ -3176,8 +3133,6 @@ static void drain_pages_zone(unsigned int cpu, struct zone *zone)
 	pcp = &pset->pcp;
 	if (pcp->count)
 		free_pcppages_bulk(zone, pcp->count, pcp);
-	memset(&per_cpu(pcp_tune_states, cpu)[zone_idx(zone)], 0,
-	       sizeof(struct pcp_tune_state));
 	local_irq_restore(flags);
 }
 
@@ -3409,39 +3364,9 @@ static void free_unref_page_commit(struct page *page, unsigned long pfn)
 	pcp = &this_cpu_ptr(zone->pageset)->pcp;
 	list_add(&page->lru, &pcp->lists[migratetype]);
 	pcp->count++;
-	{
-		int batch = READ_ONCE(pcp->batch);
-		int high = READ_ONCE(pcp->high);
-		struct pcp_tune_state *st =
-			&this_cpu_ptr(pcp_tune_states)[zone_idx(zone)];
-
-		if (!percpu_pagelist_fraction && batch > 0 &&
-		    pcp->count >= batch * 4 && !pcp_zone_healthy(zone)) {
-			high = min(high, batch * 4);
-			st->alloc_factor = 0;
-		}
-
-		if (pcp->count >= high) {
-			int nr_free = batch;
-
-			if (!percpu_pagelist_fraction && batch > 0 &&
-			    high > batch) {
-				int max_nr_free = high - batch;
-
-				nr_free <<= st->free_factor;
-				if (nr_free < max_nr_free &&
-				    st->free_factor < PCP_BATCH_SCALE_MAX)
-					st->free_factor++;
-				nr_free = clamp(nr_free, batch, max_nr_free);
-				st->alloc_factor >>= 1;
-				if (st->free_factor >= 2 &&
-				    READ_ONCE(pcp->high) > batch * 6)
-					WRITE_ONCE(pcp->high,
-						   max(batch * 6,
-						       READ_ONCE(pcp->high) - batch * 2));
-			}
-			free_pcppages_bulk(zone, nr_free, pcp);
-		}
+	if (pcp->count >= pcp->high) {
+		unsigned long batch = READ_ONCE(pcp->batch);
+		free_pcppages_bulk(zone, batch, pcp);
 	}
 }
 
