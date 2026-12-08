@@ -17,18 +17,17 @@
 #define BOEFFLA_WL_BLOCKER_VERSION	"1.2.0"
 
 /*
- * Default block list aligned with v2.0 / commit 3ee5d8b8bd71 ("power:
- * wl_blocker: use strcpy() in init") while keeping USB (a600000.ssusb),
- * Bluetooth transport (*.qcom,qup_uart, hal_bluetooth_lock, bluetooth_timer,
- * btsdio_wl), and Xiaomi TWS/ADSP locks (mi_connect, mi_link, MiSmartHub,
- * qcom_vad*) unblocked for glitch-free lockscreen TWS playback.
+ * Default block list aligned with v2.0 / commit f728eb8e124e4 while keeping
+ * USB (a600000.ssusb), Bluetooth transport (*.qcom,qup_uart,
+ * hal_bluetooth_lock, bluetooth_timer, btsdio_wl), Xiaomi TWS/ADSP locks
+ * (mi_connect, mi_link, MiSmartHub, qcom_vad*), Qualcomm IPA transfers
+ * (IPA_*), and active WLAN/WCNSS RX coex (qcom_rx_wakelock, wlan, WLAN*)
+ * unblocked to avoid lockscreen/coex TWS audio crackling and packet stalls.
  * Per-device offenders go in the runtime sysfs 'wakelock_blocker' node.
  */
 #define LIST_WL_DEFAULT \
-	"qcom_rx_wakelock;IPA_CLIENT_APPS_WAN_COAL_CONS;" \
-	"IPA_CLIENT_APPS_WAN_LOW_LAT_CONS;IPA_CLIENT_APPS_LAN_CONS;" \
-	"IPA_WS;DIAG_WS;RMNET_DFC;RMNET_SHS;rmnet_ctl;rmnet_ipa%d;" \
-	"WLAN timeout;WLAN Timer;ccmni_md1;wlan"
+	"DIAG_WS;RMNET_DFC;RMNET_SHS;rmnet_ctl;rmnet_ipa%d;" \
+	"ccmni_md1;wlan_extscan_wl;wlan_pno_wl"
 /*
  * fpc_ttw_wl (fingerprint touch-to-wake) was added here to silence pocket
  * wakes, but it breaks the primary screen-off wake path on in-display
