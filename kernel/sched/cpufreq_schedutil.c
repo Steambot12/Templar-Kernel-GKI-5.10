@@ -1086,6 +1086,10 @@ EXPORT_SYMBOL_GPL(rfx_setattr_sugov_gki510);
  */
 unsigned long sched_cpu_util(int cpu)
 {
-	return cpu_util_cfs(cpu_rq(cpu));
+	struct rq *rq = cpu_rq(cpu);
+	unsigned long max_cap = arch_scale_cpu_capacity(cpu);
+	unsigned long util = cpu_util_cfs(rq) + cpu_util_rt(rq);
+
+	return min(util, max_cap);
 }
 EXPORT_SYMBOL_GPL(sched_cpu_util);
