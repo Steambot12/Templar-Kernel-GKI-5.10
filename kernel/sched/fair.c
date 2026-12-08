@@ -117,13 +117,12 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (BORE default: 4 msec constant, units: nanoseconds)
  * (CFS  default: 1 msec * (1 + ilog(ncpus)), units: nanoseconds)
  *
- * 0.75ms, unscaled. Paired with BORE's halved wakeup deadline window
- * (vslice / 2 = 1ms in place_entity()), 0.75ms lets eligible newly
- * woken tasks preempt promptly while filtering sub-0.75ms thrashing,
- * and is passed to android_rvh_check_preempt_wakeup.
+ * 2ms, unscaled. Prevents boosted top-app pairs (UI thread, RenderThread,
+ * hwuiTask) from ping-pong preempting on every binder/futex wakeup; also
+ * passed to the android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 750000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 750000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 250000UL;
 
@@ -8045,9 +8044,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap, min_pd_cap = 0;
+	unsigned long max_spare_cap_ls = 0, target_cap;
 	unsigned long cpu_cap, util, base_energy = 0;
-	bool boosted, active_ls = false, latency_sensitive = false;
+	bool boosted, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
 	int cpu, best_energy_cpu = prev_cpu;
 	struct cpuidle_state *idle;
@@ -8085,13 +8084,13 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				min_pd = it_pd;
 			}
 		}
-		min_pd_cap = min_cap;
 
 		/*
-		 * Short-circuit to idle prev_cpu when it is in LITTLE (min_pd),
-		 * the task cannot fit on min_pd, or an active latency-sensitive
-		 * foreground task (>=50% of LITTLE capacity) is already warm on a
-		 * fitting Big/Prime prev_cpu so it does not bounce down and back.
+		 * Short-circuit to idle prev_cpu only if it is in the most
+		 * energy-efficient performance domain (min_pd), if the task cannot
+		 * run on min_pd, or if it exceeds min_pd capacity. Otherwise let
+		 * EAS evaluate energy savings to avoid pinning light tasks on
+		 * Big/Prime cores.
 		 */
 		if (!uclamp_boosted(p) && available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
@@ -8101,9 +8100,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 			if (cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd)) ||
 			    min_cpu >= nr_cpu_ids ||
-			    !task_fits_cpu(p, min_cpu) ||
-			    (uclamp_latency_sensitive(p) &&
-			     task_util_est(p) >= (min_cap >> 1))) {
+			    !task_fits_cpu(p, min_cpu)) {
 				rcu_read_unlock();
 				return prev_cpu;
 			}
@@ -8139,8 +8136,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	latency_sensitive = uclamp_latency_sensitive(p);
 	boosted = uclamp_boosted(p);
-	active_ls = latency_sensitive && !boosted &&
-		    task_util_est(p) >= (min_pd_cap >> 2);
 	target_cap = boosted ? 0 : ULONG_MAX;
 
 	for (; pd; pd = pd->next) {
@@ -8221,62 +8216,23 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				exit_lat = idle ? idle->exit_latency : 0;
 
 				/*
-				 * Balance performance and battery for latency-
-				 * sensitive idle CPUs:
-				 * - Boosted: prefer highest capacity (Prime >
-				 *   Big > LITTLE) so burst/render tasks never
-				 *   oscillate across tiers on C-state latency.
-				 * - Active unboosted top-app (>=25% of LITTLE):
-				 *   keep off LITTLE when a fitting Big/Prime
-				 *   CPU is idle, choosing lowest exit latency
-				 *   above LITTLE (awake Big over deep Prime)
-				 *   to avoid UI jitter without waking deep
-				 *   Prime unnecessarily.
-				 * - Light unboosted top-app (<25% of LITTLE):
-				 *   prefer lowest fitting tier (LITTLE) first.
+				 * Prioritize lowest C-state wakeup latency among
+				 * CPUs that satisfy util_fits_cpu(); break equal-
+				 * latency ties by capacity (largest for boosted,
+				 * smallest for unboosted) so deep-sleeping Prime
+				 * cores do not preempt awake/WFI Big cores or trap
+				 * light boosted helpers.
 				 */
-				if (boosted) {
-					if (cpu_cap < target_cap)
+				if (exit_lat > min_exit_lat)
+					continue;
+				if (exit_lat == min_exit_lat) {
+					if (boosted && cpu_cap < target_cap)
 						continue;
-					if (cpu_cap == target_cap) {
-						if (exit_lat > min_exit_lat)
-							continue;
-						if (exit_lat == min_exit_lat &&
-						    cpu != prev_cpu &&
-						    best_idle_cpu == prev_cpu)
-							continue;
-					}
-				} else if (active_ls) {
-					if (best_idle_cpu >= 0) {
-						bool cur_little = (cpu_cap <= min_pd_cap);
-						bool best_little = (target_cap <= min_pd_cap);
-
-						if (cur_little && !best_little)
-							continue;
-						if (cur_little == best_little) {
-							if (exit_lat > min_exit_lat)
-								continue;
-							if (exit_lat == min_exit_lat) {
-								if (cpu_cap < target_cap)
-									continue;
-								if (cpu_cap == target_cap &&
-								    cpu != prev_cpu &&
-								    best_idle_cpu == prev_cpu)
-									continue;
-							}
-						}
-					}
-				} else {
-					if (cpu_cap > target_cap)
+					if (!boosted && cpu_cap > target_cap)
 						continue;
-					if (cpu_cap == target_cap) {
-						if (exit_lat > min_exit_lat)
-							continue;
-						if (exit_lat == min_exit_lat &&
-						    cpu != prev_cpu &&
-						    best_idle_cpu == prev_cpu)
-							continue;
-					}
+					if (cpu_cap == target_cap && cpu != prev_cpu &&
+					    best_idle_cpu == prev_cpu)
+						continue;
 				}
 
 				min_exit_lat = exit_lat;
@@ -8604,23 +8560,12 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 * do_preempt_short/protect_slice, which depends on DELAY_DEQUEUE
 	 * infrastructure this 5.10 backport does not carry.
 	 */
-	if (entity_eligible(cfs_rq_of(pse), pse)) {
-		bool immediate = uclamp_boosted(p);
-
-		if (!immediate) {
-			rcu_read_lock();
-			immediate = uclamp_latency_sensitive(p) &&
-				    !uclamp_latency_sensitive(curr);
-			rcu_read_unlock();
-		}
-
-		if ((s64)(se->deadline - pse->deadline) >
-		    (immediate ? 0 :
-		     (s64)calc_delta_fair(sysctl_sched_wakeup_granularity, pse))) {
-			if (!next_buddy_marked)
-				set_next_buddy(pse);
-			goto preempt;
-		}
+	if (entity_eligible(cfs_rq_of(pse), pse) &&
+	    (s64)(se->deadline - pse->deadline) >
+	    (s64)calc_delta_fair(sysctl_sched_wakeup_granularity, pse)) {
+		if (!next_buddy_marked)
+			set_next_buddy(pse);
+		goto preempt;
 	}
 
 	return;
@@ -12368,8 +12313,7 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	rq_unpin_lock(this_rq, rf);
 
 	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
-	    (!READ_ONCE(this_rq->rd->overload) &&
-	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized)))) {
+	    !READ_ONCE(this_rq->rd->overload)) {
 
 		rcu_read_lock();
 		sd = rcu_dereference_check_sched_domain(this_rq->sd);
