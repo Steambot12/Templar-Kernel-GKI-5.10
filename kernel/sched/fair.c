@@ -8143,6 +8143,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 	for (; pd; pd = pd->next) {
 		unsigned long cur_delta, spare_cap, max_spare_cap = 0;
+		unsigned long prev_spare_cap = 0;
 		unsigned long rq_util_min, rq_util_max;
 		unsigned long util_min, util_max;
 		unsigned long base_energy_pd = 0;
@@ -8192,24 +8193,24 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			if (!util_fits_cpu(util, util_min, util_max, cpu))
 				continue;
 
-			/* Always use prev_cpu as a candidate. */
-			if (!latency_sensitive && cpu == prev_cpu) {
-				prev_delta = compute_energy(p, prev_cpu, pd);
-				prev_delta -= base_energy_pd;
-				best_delta = min(best_delta, prev_delta);
-			}
-
-			/*
-			 * Find the CPU with the maximum spare capacity in
-			 * the performance domain
-			 */
-			if (spare_cap > max_spare_cap) {
-				max_spare_cap = spare_cap;
-				max_spare_cap_cpu = cpu;
-			}
-
-			if (!latency_sensitive)
+			if (!latency_sensitive) {
+				if (cpu == prev_cpu) {
+					/* Always use prev_cpu as a candidate. */
+					prev_spare_cap = spare_cap;
+					prev_delta = compute_energy(p, prev_cpu, pd);
+					prev_delta -= base_energy_pd;
+					best_delta = min(best_delta, prev_delta);
+				} else if (spare_cap > max_spare_cap) {
+					/*
+					 * Find the CPU with the maximum spare capacity
+					 * among the remaining CPUs in the performance
+					 * domain.
+					 */
+					max_spare_cap = spare_cap;
+					max_spare_cap_cpu = cpu;
+				}
 				continue;
+			}
 
 			if (idle_cpu(cpu)) {
 				unsigned int exit_lat;
@@ -8262,9 +8263,9 @@ select_ls_idle:
 			}
 		}
 
-		/* Evaluate the energy impact of using this CPU. */
+		/* Evaluate the energy impact of using max_spare_cap_cpu. */
 		if (!latency_sensitive && max_spare_cap_cpu >= 0 &&
-						max_spare_cap_cpu != prev_cpu) {
+		    max_spare_cap > prev_spare_cap) {
 			cur_delta = compute_energy(p, max_spare_cap_cpu, pd);
 			cur_delta -= base_energy_pd;
 			if (cur_delta < best_delta) {
