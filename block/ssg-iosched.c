@@ -95,6 +95,7 @@ struct ssg_data {
 	 * I/O context information for each request
 	 */
 	struct ssg_request_info *rq_info;
+	unsigned int rq_info_size;
 
 	spinlock_t lock;
 	spinlock_t zone_lock;
@@ -148,7 +149,7 @@ static inline struct ssg_request_info *ssg_rq_info(struct ssg_data *ssg,
 	if (unlikely(rq->internal_tag < 0))
 		return NULL;
 
-	if (unlikely(rq->internal_tag >= rq->q->nr_requests))
+	if (unlikely(rq->internal_tag >= ssg->rq_info_size))
 		return NULL;
 
 	return &ssg->rq_info[rq->internal_tag];
@@ -477,18 +478,26 @@ static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
 	struct ssg_data *ssg = q->elevator->elevator_data;
 	struct blk_mq_tags *tags = hctx->sched_tags;
 	unsigned int depth = tags->bitmap_tags->sb.depth;
+	unsigned int alloc_depth = max_t(unsigned int, depth, q->nr_requests);
 
 	ssg->congestion_threshold_rqs = depth * congestion_threshold / 100U;
 
-	kfree(ssg->rq_info);
-	ssg->rq_info = kmalloc(depth * sizeof(struct ssg_request_info),
-			GFP_KERNEL | __GFP_ZERO);
-	if (ZERO_OR_NULL_PTR(ssg->rq_info))
-		ssg->rq_info = NULL;
+	if (alloc_depth > ssg->rq_info_size) {
+		struct ssg_request_info *new_info = kcalloc(alloc_depth,
+				sizeof(struct ssg_request_info), GFP_KERNEL);
+
+		if (new_info) {
+			if (ssg->rq_info)
+				memcpy(new_info, ssg->rq_info,
+				       ssg->rq_info_size * sizeof(*new_info));
+			kfree(ssg->rq_info);
+			ssg->rq_info = new_info;
+			ssg->rq_info_size = alloc_depth;
+		}
+	}
 
 	ssg_set_shallow_depth(ssg, tags);
-	sbitmap_queue_min_shallow_depth(tags->bitmap_tags,
-			ssg->async_write_shallow_depth);
+	sbitmap_queue_min_shallow_depth(tags->bitmap_tags, 1);
 
 	ssg_blkcg_depth_updated(hctx);
 }
@@ -516,9 +525,9 @@ static unsigned int ssg_tgroup_shallow_depth(struct blk_mq_alloc_data *data)
 {
 	struct ssg_data *ssg = data->q->elevator->elevator_data;
 	pid_t tgid = task_tgid_nr(current->group_leader);
-	int nr_requests = data->q->nr_requests;
+	unsigned int nr_requests = ssg->rq_info_size;
 	int tgroup_rqs = 0;
-	int i;
+	unsigned int i;
 
 	if (unlikely(!ssg->rq_info))
 		return 0;
@@ -562,8 +571,7 @@ static int ssg_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
 	struct blk_mq_tags *tags = hctx->sched_tags;
 
 	ssg_set_shallow_depth(ssg, tags);
-	sbitmap_queue_min_shallow_depth(tags->bitmap_tags,
-			ssg->async_write_shallow_depth);
+	sbitmap_queue_min_shallow_depth(tags->bitmap_tags, 1);
 
 	return 0;
 }
@@ -611,9 +619,6 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
     ssg->fifo_expire[WRITE] = write_expire;
     ssg->max_write_starvation = max_write_starvation;
     ssg->front_merges = 1;
-    blk_queue_max_hw_sectors(q, 128 * 8);
-    q->backing_dev_info->ra_pages = 128;
-    blk_queue_rq_timeout(q, 5000);
 
     atomic_set(&ssg->allocated_rqs, 0);
     atomic_set(&ssg->async_write_rqs, 0);
@@ -621,8 +626,9 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
     ssg->congestion_threshold_rqs = q->nr_requests * congestion_threshold / 100U;
     ssg->max_async_write_rqs = MAX_ASYNC_WRITE_RQS;
     
-    ssg->rq_info = kmalloc(q->nr_requests * sizeof(struct ssg_request_info),
-            GFP_KERNEL | __GFP_ZERO);
+    ssg->rq_info = kcalloc(q->nr_requests, sizeof(struct ssg_request_info),
+            GFP_KERNEL);
+    ssg->rq_info_size = ssg->rq_info ? q->nr_requests : 0;
     if (ZERO_OR_NULL_PTR(ssg->rq_info))
         ssg->rq_info = NULL;
 
@@ -754,11 +760,18 @@ static void ssg_prepare_request(struct request *rq)
 
 	rqi = ssg_rq_info(ssg, rq);
 	if (likely(rqi)) {
+		struct blkcg_gq *blkg;
+
 		set_thread_group_info(rqi);
 
 		rcu_read_lock();
-		rqi->blkg = blkg_lookup(css_to_blkcg(blkcg_css()), rq->q);
-		ssg_blkcg_inc_rq(rqi->blkg);
+		blkg = blkg_lookup(css_to_blkcg(blkcg_css()), rq->q);
+		if (blkg && blkg_tryget(blkg)) {
+			rqi->blkg = blkg;
+			ssg_blkcg_inc_rq(blkg);
+		} else {
+			rqi->blkg = NULL;
+		}
 		rcu_read_unlock();
 	}
 
@@ -804,8 +817,11 @@ static void ssg_finish_request(struct request *rq)
 	rqi = ssg_rq_info(ssg, rq);
 	if (likely(rqi)) {
 		clear_thread_group_info(rqi);
-		ssg_blkcg_dec_rq(rqi->blkg);
-		rqi->blkg = NULL;
+		if (rqi->blkg) {
+			ssg_blkcg_dec_rq(rqi->blkg);
+			blkg_put(rqi->blkg);
+			rqi->blkg = NULL;
+		}
 	}
 
 	if (ssg_op_is_async_write(rq->cmd_flags))
@@ -934,10 +950,13 @@ static int ssg_##name##_next_rq_show(void *data,			\
 {									\
 	struct request_queue *q = data;					\
 	struct ssg_data *ssg = q->elevator->elevator_data;		\
-	struct request *rq = ssg->next_rq[ddir];			\
+	struct request *rq;						\
 									\
+	spin_lock_irq(&ssg->lock);					\
+	rq = ssg->next_rq[ddir];					\
 	if (rq)								\
 		__blk_mq_debugfs_rq_show(m, rq);			\
+	spin_unlock_irq(&ssg->lock);					\
 	return 0;							\
 }
 SSG_DEBUGFS_DDIR_ATTRS(READ, read)

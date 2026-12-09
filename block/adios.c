@@ -283,6 +283,7 @@ struct adios_rq_data {
 	u64 pred_lat;
 	u32 block_size;
 	bool managed;
+	bool in_flight;
 } __attribute__((aligned(64)));
 
 /*
@@ -350,7 +351,7 @@ static bool lm_update_small_buckets(struct latency_model *model,
 			u64 remaining_weight =
 				threshold_weight - (cumulative_weight - bucket->sum_of_weights);
 			if (bucket->sum_of_weights > 0) {
-				sum_latency += div_u64(bucket->weighted_sum_latency *
+				sum_latency += div64_u64(bucket->weighted_sum_latency *
 					remaining_weight, bucket->sum_of_weights);
 				sum_weight += remaining_weight;
 			}
@@ -417,9 +418,9 @@ static bool lm_update_large_buckets(struct latency_model *model,
 			u64 remaining_weight =
 				threshold_weight - (cumulative_weight - bucket->sum_of_weights);
 			if (bucket->sum_of_weights > 0) {
-				sum_latency += div_u64(bucket->weighted_sum_latency *
+				sum_latency += div64_u64(bucket->weighted_sum_latency *
 					remaining_weight, bucket->sum_of_weights);
-				sum_block_size += div_u64(bucket->weighted_sum_block_size *
+				sum_block_size += div64_u64(bucket->weighted_sum_block_size *
 					remaining_weight, bucket->sum_of_weights);
 				sum_weight += remaining_weight;
 			}
@@ -490,32 +491,32 @@ static void latency_model_update(
 		snap   = per_cpu_ptr(model->pcpu_snapshot, cpu);
 
 		for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
-			u64 sw  = pcpu_b->small_bucket[i].sum_of_weights;
-			u64 sl  = pcpu_b->small_bucket[i].weighted_sum_latency;
-			u64 dsw = sw - snap->small_bucket[i].sum_of_weights;
-			u64 dsl = sl - snap->small_bucket[i].weighted_sum_latency;
+			u64 sw  = READ_ONCE(pcpu_b->small_bucket[i].sum_of_weights);
+			u64 sl  = READ_ONCE(pcpu_b->small_bucket[i].weighted_sum_latency);
+			u64 prev_sw = snap->small_bucket[i].sum_of_weights;
+			u64 prev_sl = snap->small_bucket[i].weighted_sum_latency;
 			snap->small_bucket[i].sum_of_weights = sw;
 			snap->small_bucket[i].weighted_sum_latency = sl;
-			if (dsw) {
+			if (sw > prev_sw && sl >= prev_sl) {
 				asb = &aggr->small_bucket[i];
-				asb->sum_of_weights += dsw;
-				asb->weighted_sum_latency += dsl;
+				asb->sum_of_weights += sw - prev_sw;
+				asb->weighted_sum_latency += sl - prev_sl;
 			}
 
-			u64 lw  = pcpu_b->large_bucket[i].sum_of_weights;
-			u64 ll  = pcpu_b->large_bucket[i].weighted_sum_latency;
-			u64 lb  = pcpu_b->large_bucket[i].weighted_sum_block_size;
-			u64 dlw = lw - snap->large_bucket[i].sum_of_weights;
-			u64 dll = ll - snap->large_bucket[i].weighted_sum_latency;
-			u64 dlb = lb - snap->large_bucket[i].weighted_sum_block_size;
+			u64 lw  = READ_ONCE(pcpu_b->large_bucket[i].sum_of_weights);
+			u64 ll  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_latency);
+			u64 lb  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_block_size);
+			u64 prev_lw = snap->large_bucket[i].sum_of_weights;
+			u64 prev_ll = snap->large_bucket[i].weighted_sum_latency;
+			u64 prev_lb = snap->large_bucket[i].weighted_sum_block_size;
 			snap->large_bucket[i].sum_of_weights = lw;
 			snap->large_bucket[i].weighted_sum_latency = ll;
 			snap->large_bucket[i].weighted_sum_block_size = lb;
-			if (dlw) {
+			if (lw > prev_lw && ll >= prev_ll && lb >= prev_lb) {
 				alb = &aggr->large_bucket[i];
-				alb->sum_of_weights += dlw;
-				alb->weighted_sum_latency += dll;
-				alb->weighted_sum_block_size += dlb;
+				alb->sum_of_weights += lw - prev_lw;
+				alb->weighted_sum_latency += ll - prev_ll;
+				alb->weighted_sum_block_size += lb - prev_lb;
 			}
 		}
 	}
@@ -543,11 +544,11 @@ static void latency_model_update(
 	}
 
 	if (small_processed && likely(new_params->small_count))
-		new_params->base = div_u64(new_params->small_sum_delay,
+		new_params->base = div64_u64(new_params->small_sum_delay,
 			new_params->small_count);
 
 	if (large_processed && likely(new_params->large_sum_bsize))
-		new_params->slope = div_u64(new_params->large_sum_delay,
+		new_params->slope = div64_u64(new_params->large_sum_delay,
 			DIV_ROUND_UP_ULL(new_params->large_sum_bsize, 1024));
 
 	if (small_processed || large_processed || time_elapsed)
@@ -561,14 +562,17 @@ static void latency_model_update(
 
 // Bucket index for measured vs predicted latency
 static u8 lm_input_bucket_index(u64 measured, u64 predicted) {
-	u32 bucket_index;
+	u64 bucket_index;
+
+	if (unlikely(!predicted))
+		predicted = 1;
 
 	if (measured < predicted * 2)
-		bucket_index = div_u64((measured * 20), predicted);
+		bucket_index = div64_u64(measured * 20, predicted);
 	else if (measured < predicted * 5)
-		bucket_index = div_u64((measured * 10), predicted) + 20;
+		bucket_index = div64_u64(measured * 10, predicted) + 20;
 	else
-		bucket_index = div_u64((measured * 3), predicted) + 40;
+		bucket_index = div64_u64(measured * 3, predicted) + 40;
 
 	if (bucket_index >= LM_LAT_BUCKET_COUNT)
 		bucket_index = LM_LAT_BUCKET_COUNT - 1;
@@ -806,8 +810,12 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 	struct adios_data *ad = q->elevator->elevator_data;
 
 	del_from_dl_tree(ad, dl_idx, req);
-	if (!add_to_dl_tree(ad, dl_idx, req))
+	if (!add_to_dl_tree(ad, dl_idx, req)) {
+		elv_rqhash_del(q, req);
+		if (q->last_merge == req)
+			q->last_merge = NULL;
 		insert_to_prio_queue(ad, req, 0);
+	}
 }
 
 // Handle merged requests
@@ -848,8 +856,10 @@ static bool merge_or_insert_to_dl_tree(struct adios_data *ad,
 		return true;
 
 	bool dl_idx = adios_optype_not_read(rq);
-	if (!add_to_dl_tree(ad, dl_idx, rq))
+	if (!add_to_dl_tree(ad, dl_idx, rq)) {
 		insert_to_prio_queue(ad, rq, 0);
+		return false;
+	}
 
 	if (rq_mergeable(rq)) {
 		elv_rqhash_add(q, rq);
@@ -864,14 +874,13 @@ static void insert_to_prio_queue(struct adios_data *ad,
 		struct request *rq, bool pq_idx) {
 	struct adios_rq_data *rd = get_rq_data(rq);
 
-	// Update in-flight tracking atomically. Requests without rq_data are
-	// unmanaged: adios_completed_request() bails out before subtracting,
-	// so accounting them here would leak the count.
-	if (likely(rd)) {
+	// Update in-flight tracking atomically once per request lifecycle.
+	if (likely(rd) && !rd->in_flight) {
 		union adios_in_flight_rqs ifr = {
 			.count          = 1,
 			.total_pred_lat = min_t(u64, rd->pred_lat, (1ULL << 48) - 1),
 		};
+		rd->in_flight = true;
 		atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
 	}
 
@@ -894,10 +903,12 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 
 	rd->managed = true;
 	rd->block_size = blk_rq_bytes(rq);
-	rd->pred_lat =
-		latency_model_predict(&ad->latency_model[optype], rd->block_size);
-	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
-		rd->pred_lat = ad->lat_model_latency_limit;
+	if (!rd->in_flight) {
+		rd->pred_lat =
+			latency_model_predict(&ad->latency_model[optype], rd->block_size);
+		if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
+			rd->pred_lat = ad->lat_model_latency_limit;
+	}
 
 	/* Tier-0: at_head */
 	if (at_head) {
@@ -938,10 +949,12 @@ static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
 
 	rd->managed = true;
 	rd->block_size = blk_rq_bytes(rq);
-	rd->pred_lat =
-		latency_model_predict(&ad->latency_model[optype], rd->block_size);
-	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
-		rd->pred_lat = ad->lat_model_latency_limit;
+	if (!rd->in_flight) {
+		rd->pred_lat =
+			latency_model_predict(&ad->latency_model[optype], rd->block_size);
+		if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
+			rd->pred_lat = ad->lat_model_latency_limit;
+	}
 
 	insert_to_prio_queue(ad, rq, pq_idx);
 
@@ -1086,8 +1099,11 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		ad->bq_state[page] |= 1U << dest_idx;
 		ad->batch_count[page][optype]++;
 		optype_count[optype]++;
-		added_lat += rd->pred_lat;
-		count++;
+		if (!rd->in_flight) {
+			rd->in_flight = true;
+			added_lat += rd->pred_lat;
+			count++;
+		}
 	}} while (!stop);
 
 	if (count) {
@@ -1184,7 +1200,9 @@ static struct request *dispatch_from_pq(struct adios_data *ad) {
 
 	guard(spinlock_irqsave)(&ad->pq_lock);
 	u32 pq_state = eval_adios_state(ad, ADIOS_STATE_PQ);
-	u8  pq_idx = pq_state >> 1;
+	if (!pq_state)
+		return NULL;
+	u8  pq_idx = (pq_state & ADIOS_STATE_PQ_0) ? 0 : 1;
 	struct list_head *q = &ad->prio_queue[pq_idx];
 
 	if (unlikely(list_empty(q))) return NULL;
@@ -1292,11 +1310,12 @@ static void adios_completed_request(struct request *rq, u64 now) {
 	if (!rd)
 		return;
 
-	if (rd->managed) {
+	if (rd->in_flight) {
 		union adios_in_flight_rqs ifr_to_sub = {
 			.count          = 1,
 			.total_pred_lat = min_t(u64, rd->pred_lat, (1ULL << 48) - 1),
 		};
+		rd->in_flight = false;
 		ifr.scalar = atomic64_sub_return(
 			ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
 	}
