@@ -79,7 +79,6 @@ struct nm_sop {
 struct nm_inode_info {
     struct path r_path;
     union { struct nm_dir_node *dir_node; struct nm_leaf *leaf; const void *node; };
-    struct file *r_file;
     bool opaque;
     bool backing_child;
     struct rcu_head rcu;
@@ -98,7 +97,10 @@ struct nm_child_array {
 };
 
 struct nm_dir_node {
-    struct rcu_head rcu;
+    union {
+        struct rcu_head rcu;
+        struct nm_dir_node *free_next;
+    };
     struct nm_child_array __rcu *children;
     int readdir_count;
     atomic_t refs;
@@ -421,11 +423,42 @@ static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_in
 
 static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, const struct file_operations *fop)
 {
+    if (!fop)
+        return -ENOTDIR;
     if (fop->iterate_shared)
         return fop->iterate_shared(file, ctx);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
     else if (fop->iterate)
         return fop->iterate(file, ctx);
+#endif
+    return -ENOTDIR;
+}
+
+static inline int nm_call_iterate_locked(struct file *file, struct dir_context *ctx,
+                                         const struct file_operations *fop, bool need_lock)
+{
+    struct inode *inode;
+    int res;
+
+    if (!need_lock)
+        return nm_call_iterate(file, ctx, fop);
+    if (!fop)
+        return -ENOTDIR;
+
+    inode = file_inode(file);
+    if (fop->iterate_shared) {
+        inode_lock_shared_nested(inode, I_MUTEX_CHILD);
+        res = fop->iterate_shared(file, ctx);
+        inode_unlock_shared(inode);
+        return res;
+    }
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
+    if (fop->iterate) {
+        inode_lock_nested(inode, I_MUTEX_CHILD);
+        res = fop->iterate(file, ctx);
+        inode_unlock(inode);
+        return res;
+    }
 #endif
     return -ENOTDIR;
 }
@@ -515,21 +548,6 @@ static bool nm_is_kernfs(struct super_block *sb)
     case SECURITYFS_MAGIC:
     case BPF_FS_MAGIC:
     case DEBUGFS_MAGIC:
-        return true;
-    default:
-        return false;
-    }
-}
-
-static bool nm_dir_lookup_tolerates_cross_sb(struct super_block *sb)
-{
-    switch (sb->s_magic) {
-    case F2FS_SUPER_MAGIC:
-    case EXT4_SUPER_MAGIC:
-#if defined(EROFS_SUPER_MAGIC_V1) && BITS_PER_LONG == 64
-    case EROFS_SUPER_MAGIC_V1:
-#endif
-    case SQUASHFS_MAGIC:
         return true;
     default:
         return false;

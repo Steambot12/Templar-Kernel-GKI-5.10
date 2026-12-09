@@ -5,6 +5,8 @@
 #include <linux/cred.h>
 #include <linux/xattr.h>
 #include <linux/module.h>
+#include <linux/mount.h>
+#include <linux/uaccess.h>
 #include "nomount.h"
 
 /*** Helpers ***/
@@ -132,23 +134,15 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
     struct dentry *dentry = rule_info->r_path.dentry;
     struct inode *old_inode = d_backing_inode(dentry), *new_inode;
     struct dentry *parent, *new;
-    const char *name;
-    unsigned seq;
-    u16 len;
+    struct name_snapshot name_snap;
 
     if (!old_inode) return -ENOENT;
     if (!nm_backing_gone(dentry)) return 0;
 
-    for (;;) {
-        seq = raw_seqcount_begin(&dentry->d_seq);
-        parent = dget_parent(dentry);
-        name = dentry->d_name.name;
-        len = dentry->d_name.len;
-        if (!read_seqcount_retry(&dentry->d_seq, seq)) break;
-        dput(parent);
-    }
-
-    new = nm_lookup_one_len_unlocked(name, parent, len);
+    take_dentry_name_snapshot(&name_snap, dentry);
+    parent = dget_parent(dentry);
+    new = nm_lookup_one_len_unlocked(name_snap.name.name, parent, name_snap.name.len);
+    release_dentry_name_snapshot(&name_snap);
     dput(parent);
     if (IS_ERR(new)) return PTR_ERR(new);
 
@@ -163,10 +157,49 @@ static int nm_rebind_path(struct nm_rule_info *rule_info)
     return 0;
 }
 
+static DEFINE_SPINLOCK(nm_dir_free_lock);
+static struct nm_dir_node *nm_dir_free_list;
+
+static void nm_dir_free_worker(struct work_struct *work)
+{
+    struct nm_dir_node *list, *dir;
+    unsigned long flags;
+
+    for (;;) {
+        spin_lock_irqsave(&nm_dir_free_lock, flags);
+        list = nm_dir_free_list;
+        nm_dir_free_list = NULL;
+        spin_unlock_irqrestore(&nm_dir_free_lock, flags);
+
+        if (!list)
+            break;
+
+        while (list) {
+            dir = list;
+            list = dir->free_next;
+            if (dir->pinned_dentry)
+                dput(dir->pinned_dentry);
+            kfree(rcu_dereference_raw(dir->children));
+            kfree(dir);
+        }
+    }
+}
+
+static DECLARE_WORK(nm_dir_free_work, nm_dir_free_worker);
+
 static void nm_dir_rcu_free(struct rcu_head *head)
 {
     struct nm_dir_node *dir = container_of(head, struct nm_dir_node, rcu);
-    if (dir->pinned_dentry) dput(dir->pinned_dentry);
+
+    if (dir->pinned_dentry) {
+        unsigned long flags;
+        spin_lock_irqsave(&nm_dir_free_lock, flags);
+        dir->free_next = nm_dir_free_list;
+        nm_dir_free_list = dir;
+        spin_unlock_irqrestore(&nm_dir_free_lock, flags);
+        schedule_work(&nm_dir_free_work);
+        return;
+    }
     kfree(rcu_dereference_raw(dir->children));
     kfree(dir);
 }
@@ -183,7 +216,6 @@ static inline void nm_destroy_virtual_inode(struct inode *inode)
     if (!info) return;
 
     WRITE_ONCE(inode->i_private, NULL);
-    if (info->r_file) fput(info->r_file);
     if (inode->i_op == &nm_file_iops) nm_leaf_put(info->leaf);
     else nm_dir_put(info->dir_node);
     if (info->r_path.dentry) path_put(&info->r_path);
@@ -373,11 +405,22 @@ static bool nm_binding_matches_rule(struct inode *inode, const struct nm_rule *r
         return false;
     if (d != rule->r_path.dentry) {
         struct dentry *rd = rule->r_path.dentry;
-        if (d->d_parent != rd->d_parent || d->d_name.len != rd->d_name.len ||
-            memcmp(d->d_name.name, rd->d_name.name, rd->d_name.len))
+        struct name_snapshot s1, s2;
+        bool same;
+
+        if (!rd || READ_ONCE(d->d_parent) != READ_ONCE(rd->d_parent))
+            return false;
+        take_dentry_name_snapshot(&s1, d);
+        take_dentry_name_snapshot(&s2, rd);
+        same = (s1.name.len == s2.name.len && !memcmp(s1.name.name, s2.name.name, s1.name.len));
+        release_dentry_name_snapshot(&s2);
+        release_dentry_name_snapshot(&s1);
+        if (!same)
             return false;
     }
-    r_inode = d_backing_inode(d);
+    r_inode = READ_ONCE(d->d_inode);
+    if (!r_inode)
+        return false;
     return nm_inode_matches_attrs(inode, r_inode);
 }
 
@@ -486,13 +529,13 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
         goto emit_virtual;
     }
     if (unlikely(uid_blocked || !dir_node))
-        return nm_call_iterate(real_file, ctx, fop);
+        return nm_call_iterate_locked(real_file, ctx, fop, !native_view);
 
     struct nm_proxy_ctx proxy_ctx = {
         .ctx.actor = nm_actor_proxy, .ctx.pos = ctx->pos, .orig_ctx = ctx,
         .dir_node = dir_node, .fsuid = fsuid, .native_view = native_view,
     };
-    res = nm_call_iterate(real_file, &proxy_ctx.ctx, fop);
+    res = nm_call_iterate_locked(real_file, &proxy_ctx.ctx, fop, !native_view);
     ctx->pos = proxy_ctx.ctx.pos;
     if (res < 0 || proxy_ctx.emitted) return res;
     ctx->pos = nm_pack_pos(0, 0);
@@ -530,32 +573,56 @@ static int nm_hijacked_unlink(struct inode *dir, struct dentry *dentry)
 {
     const struct inode_operations *orig_iop;
     struct nm_dir_ops *nm_iop;
-    struct nm_dir_node *dir_node;
+    struct nm_dir_node *dir_node = NULL;
     struct nm_leaf *leaf;
     struct nm_rule *rule;
     struct inode *inode = d_inode(dentry);
     uid_t fsuid = current_fsuid().val;
+    bool is_admin = capable(CAP_SYS_ADMIN);
     int ret;
 
     if (unlikely(!inode))
         return -ENOENT;
 
-    orig_iop = smp_load_acquire(&dir->i_op);
-    if ((nm_iop = nm_get_nm_iop(orig_iop)))
+    rcu_read_lock();
+    orig_iop = rcu_dereference(dir->i_op);
+    if ((nm_iop = nm_get_nm_iop(orig_iop))) {
+        struct nm_dir_node *d = rcu_dereference(nm_iop->dir_node);
         orig_iop = nm_iop->orig_iop;
-    if (unlikely(!nm_iop || !nm_inode_is_virtual(inode) || nm_is_uid_blocked(fsuid)))
-        goto do_real_unlink;
+        if (d && atomic_inc_not_zero(&d->refs))
+            dir_node = d;
+    }
+    rcu_read_unlock();
 
-    if (mutex_lock_interruptible(&nm_mutex)) return -ERESTARTSYS;
-    dir_node = rcu_dereference_protected(nm_iop->dir_node, lockdep_is_held(&nm_mutex));
+    if (unlikely(!dir_node || !nm_inode_is_virtual(inode) || nm_is_uid_blocked(fsuid))) {
+        nm_dir_put(dir_node);
+        goto do_real_unlink;
+    }
+
+    /*
+     * VFS already holds dir->i_rwsem while nm_add_rule_locked() acquires
+     * nm_mutex -> path lookup (i_rwsem). Use mutex_trylock() to prevent
+     * AB-BA deadlock under concurrent rule updates.
+     */
+    if (!mutex_trylock(&nm_mutex)) {
+        nm_dir_put(dir_node);
+        return -EBUSY;
+    }
     leaf = nm_find_leaf_in_dir(dir_node, dentry->d_name.name, dentry->d_name.len);
     if (unlikely(!leaf || !(rule = nm_select_rule(leaf, fsuid)) || (!rule->target_uid && !rule->uid_end))) {
         mutex_unlock(&nm_mutex);
+        nm_dir_put(dir_node);
         goto do_real_unlink;
+    }
+    if (!is_admin && (rule->target_uid != fsuid || rule->uid_end != fsuid || rule->deny_start)) {
+        mutex_unlock(&nm_mutex);
+        nm_dir_put(dir_node);
+        return -EPERM;
     }
 
     ret = nm_del_rule_locked(leaf->paths, leaf->v_len, rule->target_uid, rule->uid_end, rule->deny_start, rule->deny_end);
     mutex_unlock(&nm_mutex);
+    nm_dir_put(dir_node);
     if (ret)
         return ret;
 
@@ -585,6 +652,27 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
 
     if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
         return -EPERM;
+
+    /*
+     * Before a real child leaves old_dir, detach any &old_ops->fake_dops
+     * pointer so old_dentry can never retain a dangling d_op if old_dir
+     * is later evicted and old_ops is freed via kfree_rcu().
+     */
+    if (old_dir != new_dir) {
+        rcu_read_lock();
+        struct nm_dir_ops *old_ops = nm_get_nm_iop(rcu_dereference(old_dir->i_op));
+        if (old_ops) {
+            const struct dentry_operations *orig_dops = nm_get_orig_dops(old_ops);
+            spin_lock(&old_dentry->d_lock);
+            if (old_dentry->d_op == &old_ops->fake_dops) {
+                old_dentry->d_op = orig_dops;
+                if (!orig_dops || !orig_dops->d_revalidate)
+                    old_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+            }
+            spin_unlock(&old_dentry->d_lock);
+        }
+        rcu_read_unlock();
+    }
 
     orig_iop = nm_get_real_iop(old_dir);
     if (orig_iop && orig_iop->rename)
@@ -669,30 +757,18 @@ static int nm_open(struct inode *inode, struct file *file)
         return 0;
     }
 
-    bool readonly = (file->f_flags & ~(O_LARGEFILE | O_CLOEXEC)) == O_RDONLY;
-    if (readonly && (real_file = smp_load_acquire(&info->r_file)) && real_file->f_cred == file->f_cred) {
-        if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
-        file->private_data = real_file;
-        return 0;
-    }
-
     real_file = dentry_open(&info->r_path, (file->f_flags & ~(O_CREAT | O_EXCL | O_NOCTTY)), file->f_cred);
     if (IS_ERR(real_file)) return PTR_ERR(real_file);
 
     if (!S_ISDIR(inode->i_mode)) nm_sync_inode_size(inode, file_inode(real_file));
     file->private_data = real_file;
-    if (readonly && !READ_ONCE(info->r_file) && S_ISREG(inode->i_mode)) {
-        unsigned long magic = info->r_path.dentry->d_sb->s_magic;
-        if (magic == EXT4_SUPER_MAGIC || magic == F2FS_SUPER_MAGIC) cmpxchg(&info->r_file, NULL, real_file);
-    }
     return 0;
 }
 
 static int nm_release(struct inode *inode, struct file *file)
 {
-    struct nm_inode_info *info = READ_ONCE(inode->i_private);
     struct file *real_file = file->private_data;
-    if (real_file && info && real_file != READ_ONCE(info->r_file)) fput(real_file);
+    if (real_file) fput(real_file);
     file->private_data = NULL;
     return 0;
 }
@@ -725,7 +801,7 @@ static ssize_t nm_read_iter(struct kiocb *iocb, struct iov_iter *to)
     struct file *real_file = file->private_data;
     ssize_t ret;
     if (!real_file || !real_file->f_op->read_iter) return -EINVAL;
-    if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
+    if (unlikely(!is_sync_kiocb(iocb))) return -EOPNOTSUPP;
 
     iocb->ki_filp = real_file;
     ret = real_file->f_op->read_iter(iocb, to);
@@ -740,11 +816,13 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
     struct file *real_file = file->private_data;
     ssize_t ret;
     if (!real_file || !real_file->f_op->write_iter) return -EINVAL;
-    if (unlikely(!is_sync_kiocb(iocb) && (iocb->ki_flags & IOCB_DIRECT))) return -EOPNOTSUPP;
+    if (unlikely(!is_sync_kiocb(iocb))) return -EOPNOTSUPP;
 
+    file_start_write(real_file);
     iocb->ki_filp = real_file;
     ret = real_file->f_op->write_iter(iocb, from);
     iocb->ki_filp = file;
+    file_end_write(real_file);
     if (ret > 0) nm_sync_inode_size(file_inode(file), file_inode(real_file));
 
     return ret;
@@ -763,8 +841,38 @@ static inline void nm_clear_inode_private(struct inode *inode)
 
 static int nm_mmap(struct file *file, struct vm_area_struct *vma)
 {
-    int ret = generic_file_mmap(file, vma);
-    if (!ret) nm_clear_inode_private(file_inode(file));
+    struct file *real_file = file->private_data;
+    int ret;
+
+    if (!real_file || !real_file->f_op->mmap)
+        return -ENODEV;
+    if (WARN_ON(file != vma->vm_file))
+        return -EIO;
+
+    /*
+     * Keep read-only / MAP_PRIVATE page-cache mappings on generic_file_mmap()
+     * so /proc/<pid>/maps preserves the virtual path, while delegating any
+     * writable MAP_SHARED mapping (or non-page-cache file) to the backing
+     * filesystem's mmap/vm_ops (page_mkwrite) to prevent FS corruption.
+     */
+    if (!((vma->vm_flags & VM_SHARED) && (vma->vm_flags & (VM_WRITE | VM_MAYWRITE))) &&
+        file_inode(file)->i_mapping == file_inode(real_file)->i_mapping &&
+        file_inode(real_file)->i_mapping->a_ops &&
+        file_inode(real_file)->i_mapping->a_ops->readpage) {
+        ret = generic_file_mmap(file, vma);
+        if (!ret) nm_clear_inode_private(file_inode(file));
+        return ret;
+    }
+
+    vma->vm_file = get_file(real_file);
+    ret = call_mmap(vma->vm_file, vma);
+    if (ret) {
+        vma->vm_file = file;
+        fput(real_file);
+    } else {
+        fput(file);
+        nm_clear_inode_private(file_inode(file));
+    }
     return ret;
 }
 
@@ -869,22 +977,36 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
 {
     struct inode *v_inode = d_inode(dentry);
     struct nm_inode_info *info = v_inode->i_private;
+    struct iattr newattrs;
     struct inode *r_inode;
     int err;
 
     if (unlikely(!info)) return -EIO;
     if (!info->r_path.dentry) return 0;
 
+    err = mnt_want_write(info->r_path.mnt);
+    if (err) return err;
+
+    newattrs = *attr;
+    if (newattrs.ia_valid & ATTR_FILE) {
+        struct file *real_file = newattrs.ia_file ? newattrs.ia_file->private_data : NULL;
+        if (real_file)
+            newattrs.ia_file = real_file;
+        else
+            newattrs.ia_valid &= ~ATTR_FILE;
+    }
+
     r_inode = d_backing_inode(info->r_path.dentry);
     inode_lock(r_inode);
-    err = notify_change(IDMAP_CALL info->r_path.dentry, attr, NULL);
+    err = notify_change(IDMAP_CALL info->r_path.dentry, &newattrs, NULL);
     inode_unlock(r_inode);
+    mnt_drop_write(info->r_path.mnt);
 
     if (likely(!err)) {
-        if (attr->ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
-        if (attr->ia_valid & ATTR_MODE) v_inode->i_mode = nm_visible_mode(r_inode->i_mode);
-        if (attr->ia_valid & ATTR_UID)  v_inode->i_uid = r_inode->i_uid;
-        if (attr->ia_valid & ATTR_GID)  v_inode->i_gid = r_inode->i_gid;
+        if (newattrs.ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
+        if (newattrs.ia_valid & ATTR_MODE) v_inode->i_mode = nm_visible_mode(r_inode->i_mode);
+        if (newattrs.ia_valid & ATTR_UID)  v_inode->i_uid = r_inode->i_uid;
+        if (newattrs.ia_valid & ATTR_GID)  v_inode->i_gid = r_inode->i_gid;
         nm_sync_inode_times(v_inode, r_inode);
     }
     return err;
@@ -919,10 +1041,9 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
 {
     struct nm_inode_info *info = dir->i_private;
     struct nm_rule_info rule_info = {0};
-    struct inode *r_dir;
-    struct dentry *res;
+    struct dentry *backing;
     uid_t fsuid;
-    bool uid_blocked, found = false, has_leaf = false;
+    bool uid_blocked, found = false;
 
     if (unlikely(!info))
         goto negative_dentry;
@@ -930,7 +1051,6 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
     uid_blocked = nm_is_uid_blocked((fsuid = current_fsuid().val));
     rcu_read_lock();
     struct nm_leaf *leaf = nm_find_leaf_in_dir(READ_ONCE(info->dir_node), dentry->d_name.name, dentry->d_name.len);
-    has_leaf = leaf != NULL;
     if (leaf && !uid_blocked) found = nm_resolve_rule_from_leaf(leaf, fsuid, &rule_info);
     rcu_read_unlock();
     if (found) return nm_materialize_rule(dir, dentry, &rule_info, flags);
@@ -940,40 +1060,27 @@ static struct dentry *nm_dir_lookup(struct inode *dir, struct dentry *dentry, un
 
     if (!info->r_path.dentry)
         goto negative_dentry;
-    r_dir = d_backing_inode(info->r_path.dentry);
 
-    if (r_dir->i_sb != dir->i_sb && !nm_dir_lookup_tolerates_cross_sb(r_dir->i_sb)) {
-        struct dentry *backing;
-
-        if (IS_ERR((backing = nm_lookup_one_len_unlocked(dentry->d_name.name, info->r_path.dentry, dentry->d_name.len))))
-            return backing;
-        if (d_is_negative(backing)) {
-            dput(backing);
-            goto negative_dentry;
-        }
-        if (nm_inode_is_virtual(d_inode(backing))) {
-            dput(backing);
-            return ERR_PTR(-ELOOP);
-        }
-        rule_info = (struct nm_rule_info){
-            .r_path = { .mnt = info->r_path.mnt },
-            .v_ino = d_inode(backing)->i_ino,
-            .key = (unsigned long)backing,
-            .backing_child = true,
-        };
-        rule_info.r_path.dentry = backing;
-        path_get(&rule_info.r_path);
+    if (IS_ERR((backing = nm_lookup_one_len_unlocked(dentry->d_name.name, info->r_path.dentry, dentry->d_name.len))))
+        return backing;
+    if (d_is_negative(backing)) {
         dput(backing);
-        return nm_materialize_rule(dir, dentry, &rule_info, flags);
+        goto negative_dentry;
     }
-
-    if (r_dir->i_op->lookup) {
-        res = r_dir->i_op->lookup(r_dir, dentry, flags);
-        if (!IS_ERR(res ? res : dentry) && has_leaf && !nm_is_pseudo_fs(r_dir->i_sb))
-            nm_hijack_dentry_ops(dir, res ? res : dentry, false);
-        return res;
+    if (nm_inode_is_virtual(d_inode(backing))) {
+        dput(backing);
+        return ERR_PTR(-ELOOP);
     }
-    return ERR_PTR(-EOPNOTSUPP);
+    rule_info = (struct nm_rule_info){
+        .r_path = { .mnt = info->r_path.mnt },
+        .v_ino = d_inode(backing)->i_ino,
+        .key = (unsigned long)backing,
+        .backing_child = true,
+    };
+    rule_info.r_path.dentry = backing;
+    path_get(&rule_info.r_path);
+    dput(backing);
+    return nm_materialize_rule(dir, dentry, &rule_info, flags);
 
 negative_dentry:
     nm_hijack_dentry_ops(dir, dentry, true);
@@ -1022,13 +1129,19 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
         const char *full_name;
+        int err;
 
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
         if (sb_rdonly(d_backing_inode(info->r_path.dentry)->i_sb)) return -EROFS;
+        err = mnt_want_write(info->r_path.mnt);
+        if (err) return err;
         full_name = xattr_full_name(handler, name);
         if (buffer)
-            return vfs_setxattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name, buffer, size, flags);
-        return vfs_removexattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name);
+            err = vfs_setxattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name, buffer, size, flags);
+        else
+            err = vfs_removexattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name);
+        mnt_drop_write(info->r_path.mnt);
+        return err;
     }
     return proxy->orig->set(proxy->orig, IDMAP_CALL dentry, inode, name, buffer, size, flags);
 }
@@ -1046,7 +1159,7 @@ static int nm_encode_fh(struct inode *inode, __u32 *fh, int *max_len, struct ino
 static int nm_shutdown_sync_fs(struct super_block *sb, int wait)
 {
     struct nm_sop *nm_sop = nm_get_nm_sop(smp_load_acquire(&sb->s_op));
-    if (current->pid == 1) nm_shutdown_release();
+    if (system_state >= SYSTEM_HALT) nm_shutdown_release();
     if (nm_sop && nm_sop->orig_sop && nm_sop->orig_sop->sync_fs)
         return nm_sop->orig_sop->sync_fs(sb, wait);
     return 0;
@@ -1111,6 +1224,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
             bool valid;
 
             if (flags & LOOKUP_RCU) return -ECHILD;
+            if (READ_ONCE(parent_inode->i_op) != &nm_dir_iops)
+                return nm_drop_dentry(dentry, flags, weak);
             pinfo = READ_ONCE(parent_inode->i_private);
             backing_parent = pinfo ? pinfo->r_path.dentry : NULL;
             if (!backing_parent)
@@ -1231,26 +1346,20 @@ static int nm_hijack_superblock(struct super_block *sb, bool with_xattr)
 
     if (!nm_sop) {
         if (!with_xattr && (sb_rdonly(sb) || nm_is_pseudo_fs(sb))) return 0;
-        bool kernfs = with_xattr && nm_is_kernfs(sb);
-        if (kernfs) {
-            list_for_each_entry(nm_sop, &nm_sb_list, list)
-                if (nm_sop->sb == sb) return 0;
-        }
+        if (nm_is_kernfs(sb)) return -EOPNOTSUPP;
         if (!(nm_sop = kzalloc(sizeof(*nm_sop), GFP_KERNEL))) return -ENOMEM;
         nm_sop->orig_sop = sb->s_op;
         nm_sop->sb = sb;
-        if (!kernfs) {
-            nm_sop->fake_sop = *sb->s_op;
-            nm_sop->fake_sop.put_super = nm_hijacked_put_super;
-            if (with_xattr) {
-                nm_sop->fake_sop.drop_inode = nm_hijacked_drop_inode;
-                nm_sop->fake_sop.evict_inode = nm_hijacked_evict_inode;
-            }
-            if (!sb_rdonly(sb) && !nm_is_pseudo_fs(sb))
-                nm_sop->fake_sop.sync_fs = nm_shutdown_sync_fs;
-            smp_store_release(&sb->s_op, &nm_sop->fake_sop);
-            if (with_xattr) nm_install_export_hook(nm_sop);
+        nm_sop->fake_sop = *sb->s_op;
+        nm_sop->fake_sop.put_super = nm_hijacked_put_super;
+        if (with_xattr) {
+            nm_sop->fake_sop.drop_inode = nm_hijacked_drop_inode;
+            nm_sop->fake_sop.evict_inode = nm_hijacked_evict_inode;
         }
+        if (!sb_rdonly(sb) && !nm_is_pseudo_fs(sb))
+            nm_sop->fake_sop.sync_fs = nm_shutdown_sync_fs;
+        smp_store_release(&sb->s_op, &nm_sop->fake_sop);
+        if (with_xattr) nm_install_export_hook(nm_sop);
         list_add_tail_rcu(&nm_sop->list, &nm_sb_list);
         nm_debug("Superblock successfully hijacked for dev: 0x%x\n", sb->s_dev);
     } else if (!with_xattr || nm_sop->fake_xattr) {
@@ -1347,14 +1456,20 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     typeof(dentry->d_flags) new_flags;
 
     if (unlikely(!dentry || !dir)) return;
-    iop = nm_get_nm_iop(smp_load_acquire(&dir->i_op));
+
+    rcu_read_lock();
+    iop = nm_get_nm_iop(rcu_dereference(dir->i_op));
     orig = READ_ONCE(dentry->d_op);
-    if (unlikely(!injected && !iop && orig) || nm_is_our_dops(iop, orig)) return;
+    if (unlikely(!injected && !iop && orig) || nm_is_our_dops(iop, orig)) {
+        rcu_read_unlock();
+        return;
+    }
 
     spin_lock(&dentry->d_lock);
     orig = dentry->d_op;
     if (nm_is_our_dops(iop, orig)) {
         spin_unlock(&dentry->d_lock);
+        rcu_read_unlock();
         return;
     }
 
@@ -1376,6 +1491,11 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
             } else if (current_orig == NM_DOP_INITIALIZING) {
                 while (smp_load_acquire(&iop->orig_dops) == NM_DOP_INITIALIZING) cpu_relax();
             }
+            if (smp_load_acquire(&iop->orig_dops) != orig) {
+                spin_unlock(&dentry->d_lock);
+                rcu_read_unlock();
+                return;
+            }
         }
         new_flags = dentry->d_flags | DCACHE_OP_REVALIDATE;
         dentry->d_op = &iop->fake_dops;
@@ -1383,6 +1503,7 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     }
 
     spin_unlock(&dentry->d_lock);
+    rcu_read_unlock();
 }
 
 static void nm_clear_dops_sb(struct super_block *sb)
@@ -2134,18 +2255,22 @@ static void nm_clear_state(int clear_flags)
 static int nm_process_payload(unsigned long user_addr)
 {
     struct nm_payload *payload;
-    struct page *page;
-    unsigned long pg_off = offset_in_page(user_addr);
     char *buf_ptr, *buf_end;
+    int ret = 0;
 
     BUILD_BUG_ON(NM_LEAF_HT_BITS + NM_LIST_SKIP_BITS > 32);
 
-    if (pg_off + sizeof(*payload) > PAGE_SIZE || get_user_pages_fast(user_addr, 1, FOLL_WRITE, &page) != 1) 
-        return -EFAULT;
+    payload = kmalloc(sizeof(*payload), GFP_KERNEL);
+    if (!payload)
+        return -ENOMEM;
 
-    if ((payload = (void *)((char *)kmap(page) + pg_off))->magic != NM_MAGIC_SIG) {
-        kunmap(page);
-        put_page(page);
+    if (copy_from_user(payload, (const void __user *)user_addr, sizeof(*payload))) {
+        kfree(payload);
+        return -EFAULT;
+    }
+
+    if (payload->magic != NM_MAGIC_SIG) {
+        kfree(payload);
         return -EFAULT;
     }
 
@@ -2169,7 +2294,7 @@ static int nm_process_payload(unsigned long user_addr)
                     if (!payload->status) payload->status = -EINVAL;
                     break;
                 }
-                h = *(struct nm_rule_hdr *)buf_ptr;
+                memcpy(&h, buf_ptr, sizeof(h));
                 if (unlikely(!h.v_len || h.v_len >= PATH_MAX || h.r_len >= PATH_MAX) ||
                         h.v_len + h.r_len > (size_t)(buf_end - buf_ptr) - sizeof(h)) {
                     if (!payload->status) payload->status = -EINVAL;
@@ -2195,7 +2320,7 @@ static int nm_process_payload(unsigned long user_addr)
                 struct nm_del_hdr h;
                 int err;
                 if ((size_t)(buf_end - buf_ptr) < sizeof(h)) { payload->status = -EINVAL; break; }
-                h = *(struct nm_del_hdr *)buf_ptr;
+                memcpy(&h, buf_ptr, sizeof(h));
                 if (!h.v_len || h.v_len > (size_t)(buf_end - buf_ptr) - sizeof(h)) { payload->status = -EINVAL; break; }
                 buf_ptr += sizeof(h);
                 err = nm_del_rule_locked(buf_ptr, h.v_len, h.uid, h.uid_end, h.deny_start, h.deny_end);
@@ -2252,6 +2377,7 @@ static int nm_process_payload(unsigned long user_addr)
                     if (!rules) continue;
                     for (int i = 0; i < rules->count; i++, bkt_idx++) {
                         struct nm_rule *r = &rules->rules[i];
+                        struct nm_rule_hdr hdr;
                         char *p = NULL;
                         int r_len_str = 0;
                         if (bkt == start_bkt && bkt_idx < skip) continue;
@@ -2270,12 +2396,13 @@ static int nm_process_payload(unsigned long user_addr)
 
                         if (head_len + r_len_str > (size_t)(buf_end - buf_ptr)) goto list_full;
                         if (p && p != buf_ptr + head_len) memmove(buf_ptr + head_len, p, r_len_str);
-                        *(struct nm_rule_hdr *)buf_ptr = (struct nm_rule_hdr){
+                        hdr = (struct nm_rule_hdr){
                             .flags = r->flags, .v_len = leaf->v_len, .r_len = r_len_str,
                             .uid = r->target_uid, .uid_end = r->uid_end,
                             .deny_start = r->deny_start, .deny_end = r->deny_end
                         };
-                        buf_ptr += sizeof(struct nm_rule_hdr);
+                        memcpy(buf_ptr, &hdr, sizeof(hdr));
+                        buf_ptr += sizeof(hdr);
                         memcpy(buf_ptr, leaf->paths, leaf->v_len); buf_ptr += leaf->v_len + r_len_str;
                     }
                 }
@@ -2309,10 +2436,10 @@ static int nm_process_payload(unsigned long user_addr)
         }
     }
 
-    kunmap(page);
-    set_page_dirty_lock(page);
-    put_page(page);
-    return 0;
+    if (copy_to_user((void __user *)user_addr, payload, sizeof(*payload)))
+        ret = -EFAULT;
+    kfree(payload);
+    return ret;
 }
 
 static int nm_key_preparse(struct key_preparsed_payload *prep)
@@ -2352,6 +2479,7 @@ static void __exit nomount_exit(void)
     nm_clear_state(NM_CLEAR_UIDS | NM_CLEAR_RULES | NM_CLEAR_EXIT);
     flush_work(&nm_reclaim_work);
     rcu_barrier();
+    flush_work(&nm_dir_free_work);
     nm_info("Unloaded successfully\n");
 }
 
