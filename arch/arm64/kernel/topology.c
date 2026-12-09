@@ -326,8 +326,8 @@ int arch_freq_get_on_cpu(int cpu)
 {
 	unsigned long scale;
 
-	if (!amu_freq_invariant() || !cpumask_test_cpu(cpu, amu_fie_cpus) ||
-	    !arch_scale_freq_ref(cpu))
+	if (!cpu_online(cpu) || !amu_freq_invariant() ||
+	    !cpumask_test_cpu(cpu, amu_fie_cpus) || !arch_scale_freq_ref(cpu))
 		return -EOPNOTSUPP;
 
 	scale = topology_get_freq_scale(cpu);

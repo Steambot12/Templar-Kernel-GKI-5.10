@@ -172,6 +172,7 @@ struct bbr {
 
 	u8	unused_4;		/* to preserve alignment */
 	/* PLB state removed: PLB is a 6.x mainline feature not available on 5.10 */
+	struct rcu_head rcu;
 };
 
 struct bbr_context {
@@ -179,7 +180,7 @@ struct bbr_context {
 };
 
 /* Access BBRv3 state from socket (KMI-safe: stored in tcp_sock KABI_RESERVE) */
-#define bbr_priv(sk) ((struct bbr *)(tcp_sk(sk)->bbr_v3_state))
+#define bbr_priv(sk) ((struct bbr *)READ_ONCE(tcp_sk(sk)->bbr_v3_state))
 
 
 /* Window length of min_rtt filter (in sec).
@@ -768,10 +769,8 @@ done:
 				      bbr_probe_rtt_cwnd(sk));
 }
 
-static void bbr_reset_startup_mode(struct sock *sk)
+static void bbr_reset_startup_mode(struct bbr *bbr)
 {
-	struct bbr *bbr = bbr_priv(sk);
-
 	bbr->mode = BBR_STARTUP;
 }
 
@@ -1033,13 +1032,16 @@ static void bbr_advance_max_bw_filter(struct sock *sk)
 }
 
 /* Reset the estimator for reaching full bandwidth based on bw plateau. */
-static void bbr_reset_full_bw(struct sock *sk)
+static void __bbr_reset_full_bw(struct bbr *bbr)
 {
-	struct bbr *bbr = bbr_priv(sk);
-
 	bbr->full_bw = 0;
 	bbr->full_bw_cnt = 0;
 	bbr->full_bw_now = 0;
+}
+
+static void bbr_reset_full_bw(struct sock *sk)
+{
+	__bbr_reset_full_bw(bbr_priv(sk));
 }
 
 /* How much do we want in flight? Our BDP, unless congestion cut cwnd. */
@@ -1384,16 +1386,19 @@ static void bbr_reset_lower_bounds(struct sock *sk)
 /* After bw probing (STARTUP/PROBE_UP), reset signals before entering a state
  * machine phase where we adapt our lower bound based on congestion signals.
  */
-static void bbr_reset_congestion_signals(struct sock *sk)
+static void __bbr_reset_congestion_signals(struct bbr *bbr)
 {
-	struct bbr *bbr = bbr_priv(sk);
-
 	bbr->loss_in_round = 0;
 	bbr->ecn_in_round = 0;
 	bbr->loss_in_cycle = 0;
 	bbr->ecn_in_cycle = 0;
 	bbr->bw_latest = 0;
 	bbr->inflight_latest = 0;
+}
+
+static void bbr_reset_congestion_signals(struct sock *sk)
+{
+	__bbr_reset_congestion_signals(bbr_priv(sk));
 }
 
 static void bbr_exit_loss_recovery(struct sock *sk)
@@ -2063,6 +2068,7 @@ static void bbr_init(struct sock *sk)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = bbr_priv(sk);
+	bool newly_alloc = false;
 
 	if (!bbr) {
 		/* GFP_ATOMIC: .init can run in softirq (incoming-connection
@@ -2071,7 +2077,7 @@ static void bbr_init(struct sock *sk)
 		bbr = kzalloc(sizeof(*bbr), GFP_ATOMIC);
 		if (!bbr)
 			return;
-		tp->bbr_v3_state = bbr;
+		newly_alloc = true;
 	}
 	bbr->initialized = 1;
 
@@ -2089,7 +2095,6 @@ static void bbr_init(struct sock *sk)
 	bbr->min_rtt_stamp = tcp_jiffies32;
 
 	bbr->has_seen_rtt = 0;
-	bbr_init_pacing_rate_from_rtt(sk);
 
 	bbr->round_start = 0;
 	bbr->idle_restart = 0;
@@ -2099,7 +2104,7 @@ static void bbr_init(struct sock *sk)
 	bbr->cycle_mstamp = 0;
 	bbr->cycle_idx = 0;
 
-	bbr_reset_startup_mode(sk);
+	bbr_reset_startup_mode(bbr);
 
 	bbr->ack_epoch_mstamp = tp->tcp_mstamp;
 	bbr->ack_epoch_acked = 0;
@@ -2122,13 +2127,13 @@ static void bbr_init(struct sock *sk)
 	bbr->undo_inflight_hi = 0;
 	bbr->loss_events_in_round = 0;
 	bbr->startup_ecn_rounds = 0;
-	bbr_reset_congestion_signals(sk);
+	__bbr_reset_congestion_signals(bbr);
 	bbr->bw_lo = ~0U;
 	bbr->bw_hi[0] = 0;
 	bbr->bw_hi[1] = 0;
 	bbr->inflight_lo = ~0U;
 	bbr->inflight_hi = ~0U;
-	bbr_reset_full_bw(sk);
+	__bbr_reset_full_bw(bbr);
 	bbr->bw_probe_up_cnt = ~0U;
 	bbr->bw_probe_up_acks = 0;
 	bbr->bw_probe_up_rounds = 0;
@@ -2142,6 +2147,12 @@ static void bbr_init(struct sock *sk)
 	bbr->ecn_alpha = bbr_param(sk, ecn_alpha_init);
 	bbr->alpha_last_delivered = 0;
 	bbr->alpha_last_delivered_ce = 0;
+
+	if (newly_alloc) {
+		/* Publish only after all fields are initialized for lockless RCU readers. */
+		smp_store_release(&tp->bbr_v3_state, bbr);
+	}
+	bbr_init_pacing_rate_from_rtt(sk);
 	/* PLB stripped on 5.10. */
 
 	/* fast_ack_mode removed: KMI-safe version */
@@ -2215,12 +2226,12 @@ static void bbr_release(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = bbr_priv(sk);
 
-	/* kfree(NULL) is safe. Clear the pointer so that a later bbr_init() on a
-	 * reused socket (e.g. after tcp_disconnect()) re-allocates rather than
-	 * dereferencing freed memory.
+	/* Detach before RCU-deferred free so lockless inet_diag/bbr_get_info()
+	 * readers under rcu_read_lock() cannot observe freed memory.
 	 */
-	kfree(bbr);
-	tp->bbr_v3_state = NULL;
+	WRITE_ONCE(tp->bbr_v3_state, NULL);
+	if (bbr)
+		kfree_rcu(bbr, rcu);
 }
 
 static u32 bbr_ssthresh(struct sock *sk)
@@ -2245,12 +2256,16 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 {
 	if (ext & (1 << (INET_DIAG_BBRINFO - 1)) ||
 	    ext & (1 << (INET_DIAG_VEGASINFO - 1))) {
-		struct bbr *bbr = bbr_priv(sk);
+		struct bbr *bbr;
 		struct tcp_bbr_info *bbr_info = &info->bbr;
 		u64 bw, bw_hi, bw_lo;
 
-		if (!bbr)
+		rcu_read_lock();
+		bbr = smp_load_acquire(&tcp_sk(sk)->bbr_v3_state);
+		if (!bbr) {
+			rcu_read_unlock();
 			return 0;  /* state not allocated yet (pre-init) */
+		}
 
 		bw = bbr_bw_bytes_per_sec(sk, bbr_bw(sk));
 		bw_hi = bbr_bw_bytes_per_sec(sk, bbr_max_bw(sk));
@@ -2263,6 +2278,7 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 		bbr_info->bbr_min_rtt		= bbr->min_rtt_us;
 		bbr_info->bbr_pacing_gain	= bbr->pacing_gain;
 		bbr_info->bbr_cwnd_gain		= bbr->cwnd_gain;
+		rcu_read_unlock();
 		/* extended v3 diag fields stripped on 5.10 (tcp_bbr_info
 		 * struct in 5.10 only carries bbr_bw_lo/hi/min_rtt/gain).
 		 */

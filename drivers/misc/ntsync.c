@@ -23,7 +23,11 @@
 
 #ifndef lockdep_assert
 #define lockdep_assert(cond)        do { (void)(cond); } while (0)
+#endif
+#ifndef lockdep_is_held
 #define lockdep_is_held(lock)       1
+#endif
+#ifndef LOCK_STATE_NOT_HELD
 #define LOCK_STATE_NOT_HELD         0
 #endif
 
@@ -972,6 +976,11 @@ static int setup_wait(struct ntsync_device *dev,
 
 		if (!obj)
 			goto err;
+
+		if (obj->type == NTSYNC_TYPE_MUTEX && !args->owner) {
+			put_obj(obj);
+			goto err;
+		}
 
 		if (all) {
 			/* Check that the objects are all distinct. */
