@@ -40,19 +40,22 @@ struct zstd_ctx {
 	zstd_dctx *dctx;
 	void *cwksp;
 	void *dwksp;
+	uint level;
 };
 
-static zstd_parameters zstd_params(void)
+static zstd_parameters zstd_params(uint level)
 {
-	return zstd_get_params(compression_level, PAGE_SIZE);
+	return zstd_get_params(level, PAGE_SIZE);
 }
 
 static int zstd_comp_init(struct zstd_ctx *ctx)
 {
 	int ret = 0;
-	const zstd_parameters params = zstd_params();
+	uint level = READ_ONCE(compression_level);
+	const zstd_parameters params = zstd_params(level);
 	const size_t wksp_size = zstd_cctx_workspace_bound(&params.cParams);
 
+	ctx->level = level;
 	ctx->cwksp = vzalloc(wksp_size);
 	if (!ctx->cwksp) {
 		ret = -ENOMEM;
@@ -170,7 +173,7 @@ static int __zstd_compress(const u8 *src, unsigned int slen,
 {
 	size_t out_len;
 	struct zstd_ctx *zctx = ctx;
-	const zstd_parameters params = zstd_params();
+	const zstd_parameters params = zstd_params(zctx->level);
 
 	out_len = zstd_compress_cctx(zctx->cctx, dst, *dlen, src, slen, &params);
 	if (zstd_is_error(out_len))

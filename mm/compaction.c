@@ -1186,7 +1186,8 @@ static bool suitable_migration_source(struct compact_control *cc,
 	if (pageblock_skip_persistent(page))
 		return false;
 
-	if (cc->ignore_block_suitable)
+	if ((cc->mode != MIGRATE_ASYNC) || !cc->direct_compaction ||
+	    cc->ignore_block_suitable)
 		return true;
 
 	block_mt = get_pageblock_migratetype(page);

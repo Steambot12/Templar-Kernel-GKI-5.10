@@ -192,10 +192,6 @@ int sysctl_workingset_protection __read_mostly = 1;
 u8 sysctl_anon_min_ratio  __read_mostly = CONFIG_ANON_MIN_RATIO;
 u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
 u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
-static u64 sysctl_anon_min_ratio_kb  __read_mostly = 0;
-static u64 sysctl_clean_low_ratio_kb __read_mostly = 0;
-static u64 sysctl_clean_min_ratio_kb __read_mostly = 0;
-static u64 workingset_protection_prev_totalram __read_mostly = 0;
 
 /*
  * From 0 .. 200.  Higher means more swappy.
@@ -2608,7 +2604,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * also drop the below_min gates for this pass so shrink_page_list()
 	 * does not bounce all isolated pages back to keep_locked.
 	 */
-	{
+	if (sc->clean_below_min || sc->anon_below_min) {
 		bool all_zero = true;
 
 		for_each_evictable_lru(lru) {
@@ -2814,49 +2810,42 @@ int vm_workingset_protection_update_handler(
 	struct ctl_table *table, int write,
 	void __user *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
-	if (ret || !write)
-		return ret;
-
-	workingset_protection_prev_totalram = 0;
-
-	return 0;
+	return proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
 }
 
 static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
 {
-	unsigned long node_mem_total;
+	unsigned long node_mem_total = 0;
+	unsigned long anon_min_pages = 0;
+	unsigned long clean_low_pages = 0;
+	unsigned long clean_min_pages = 0;
+	u8 anon_ratio, clean_low_ratio, clean_min_ratio;
 	struct sysinfo i;
 
-	if (!sysctl_workingset_protection) {
+	if (!READ_ONCE(sysctl_workingset_protection)) {
 		sc->anon_below_min = 0;
 		sc->clean_below_low = 0;
 		sc->clean_below_min = 0;
 		return;
 	}
 
-	if (likely(sysctl_anon_min_ratio  ||
-	           sysctl_clean_low_ratio ||
-	           sysctl_clean_min_ratio)) {
+	anon_ratio = READ_ONCE(sysctl_anon_min_ratio);
+	clean_low_ratio = READ_ONCE(sysctl_clean_low_ratio);
+	clean_min_ratio = READ_ONCE(sysctl_clean_min_ratio);
+
+	if (likely(anon_ratio || clean_low_ratio || clean_min_ratio)) {
 #ifdef CONFIG_NUMA
 		si_meminfo_node(&i, pgdat->node_id);
 #else
 		si_meminfo(&i);
 #endif
 		node_mem_total = i.totalram;
-
-		if (unlikely(workingset_protection_prev_totalram != node_mem_total)) {
-			sysctl_anon_min_ratio_kb  =
-				node_mem_total * sysctl_anon_min_ratio  / 100;
-			sysctl_clean_low_ratio_kb =
-				node_mem_total * sysctl_clean_low_ratio / 100;
-			sysctl_clean_min_ratio_kb =
-				node_mem_total * sysctl_clean_min_ratio / 100;
-			workingset_protection_prev_totalram = node_mem_total;
-		}
+		anon_min_pages = node_mem_total * anon_ratio / 100;
+		clean_low_pages = node_mem_total * clean_low_ratio / 100;
+		clean_min_pages = node_mem_total * clean_min_ratio / 100;
 	}
 
-	if (sysctl_anon_min_ratio) {
+	if (anon_ratio) {
 		unsigned long reclaimable_anon;
 
 		reclaimable_anon =
@@ -2864,11 +2853,11 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 			node_page_state(pgdat, NR_INACTIVE_ANON) +
 			node_page_state(pgdat, NR_ISOLATED_ANON);
 
-		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
+		sc->anon_below_min = reclaimable_anon < anon_min_pages;
 	} else
 		sc->anon_below_min = 0;
 
-	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
+	if (clean_low_ratio || clean_min_ratio) {
 		unsigned long reclaimable_file, dirty, clean;
 
 		reclaimable_file =
@@ -2881,8 +2870,8 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 		else
 			clean = 0;
 
-		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
-		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
+		sc->clean_below_low = clean < clean_low_pages;
+		sc->clean_below_min = clean < clean_min_pages;
 	} else {
 		sc->clean_below_low = 0;
 		sc->clean_below_min = 0;
@@ -4429,6 +4418,7 @@ int kswapd_run(int nid)
 		pr_err("Failed to start kswapd on node %d\n", nid);
 		ret = PTR_ERR(pgdat->kswapd);
 		pgdat->kswapd = NULL;
+		return ret;
 	}
 
 	ret = kfifo_alloc(&kcompress_data[nid].kcompress_fifo,

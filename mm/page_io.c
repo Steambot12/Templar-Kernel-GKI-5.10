@@ -196,12 +196,16 @@ bad_bmap:
 	goto out;
 }
 
+static DEFINE_SPINLOCK(kcompress_fifo_lock);
+
 static bool swap_sched_async_compress(struct page *page)
 {
 	struct swap_info_struct *sis;
 	int node_id = numa_node_id();
+	unsigned long flags;
+	bool queued = false;
 
-	if (unlikely(!kcompress_data[node_id].kcompressd))
+	if (unlikely(!READ_ONCE(kcompress_data[node_id].kcompressd)))
 		return false;
 
 	if (!current_is_kswapd())
@@ -212,11 +216,23 @@ static bool swap_sched_async_compress(struct page *page)
 
 	sis = page_swap_info(page);
 	if (data_race(sis->flags & SWP_SYNCHRONOUS_IO)) {
+		/*
+		 * Pin page across async swap-out so kcompressd cannot race
+		 * with concurrent page freeing after bdev_write_page() unlocks
+		 * the page before __swap_writepage() accounts vm events.
+		 */
+		get_page(page);
+		spin_lock_irqsave(&kcompress_fifo_lock, flags);
 		if (kfifo_avail(&kcompress_data[node_id].kcompress_fifo) >= sizeof(page) &&
-			kfifo_in(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
+		    kfifo_in(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page)))
+			queued = true;
+		spin_unlock_irqrestore(&kcompress_fifo_lock, flags);
+
+		if (queued) {
 			wake_up_interruptible(&kcompress_data[node_id].kcompressd_wait);
 			return true;
 		}
+		put_page(page);
 	}
 
 	return false;
@@ -323,7 +339,8 @@ int kcompressd(void *p)
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
 	set_user_nice(current, 5);
 
-	while (!kthread_should_stop()) {
+	while (!kthread_should_stop() ||
+	       !kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo)) {
 		wait_event_interruptible(kcompress_data[node_id].kcompressd_wait,
 				!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo) ||
 				kthread_should_stop());
@@ -336,6 +353,7 @@ int kcompressd(void *p)
 		batch = 0;
 		while (kfifo_out(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
 			__swap_writepage(page, &wbc, end_swap_bio_write);
+			put_page(page);
 			if (++batch >= SWAP_CLUSTER_MAX) {
 				batch = 0;
 				cond_resched();

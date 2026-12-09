@@ -119,18 +119,19 @@ static void zram_clear_flag(struct zram *zram, u32 index,
 }
 
 /* BACKPORT (v6.2): 2-bit compression-priority index stored in slot flags */
-#define ZRAM_COMP_PRIORITY_MASK	0x3
+#define ZRAM_COMP_PRIORITY_MASK	0x3UL
 
 static inline void zram_set_priority(struct zram *zram, u32 index, u32 prio)
 {
-	prio &= ZRAM_COMP_PRIORITY_MASK;
+	unsigned long p = prio & ZRAM_COMP_PRIORITY_MASK;
+
 	/*
 	 * Clear previous priority value first, in case if we recompress
 	 * further an already recompressed page
 	 */
 	zram->table[index].flags &= ~(ZRAM_COMP_PRIORITY_MASK <<
 				      ZRAM_COMP_PRIORITY_BIT1);
-	zram->table[index].flags |= (prio << ZRAM_COMP_PRIORITY_BIT1);
+	zram->table[index].flags |= (p << ZRAM_COMP_PRIORITY_BIT1);
 }
 
 static inline u32 zram_get_priority(struct zram *zram, u32 index)
@@ -1085,8 +1086,11 @@ static ssize_t recomp_algorithm_show(struct device *dev,
 	for (prio = ZRAM_SECONDARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
 		if (!zram->comp_algs[prio][0])
 			continue;
+		if (sz >= PAGE_SIZE - 2)
+			break;
 		sz += scnprintf(buf + sz, PAGE_SIZE - sz - 2, "#%u: ", prio);
-		sz += zcomp_available_show(zram->comp_algs[prio], buf + sz);
+		sz += zcomp_available_show_n(zram->comp_algs[prio],
+					     buf + sz, PAGE_SIZE - sz);
 	}
 	up_read(&zram->init_lock);
 
@@ -1199,28 +1203,34 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 
 	/* Find the highest-priority algorithm that shrinks it further. */
 	best_len = comp_len_old;
-	for (prio = cur_prio + 1; prio <= prio_max; prio++) {
-		if (!zram->comps[prio])
-			continue;
+	{
+		bool tried_any = false;
 
-		zstrm = zcomp_stream_get(zram->comps[prio]);
-		src = kmap_atomic(page);
-		ret = zcomp_compress(zstrm, src, &comp_len_new);
-		kunmap_atomic(src);
-		zcomp_stream_put(zram->comps[prio]);
-		if (ret)
-			continue;
+		for (prio = cur_prio + 1; prio <= prio_max; prio++) {
+			if (!zram->comps[prio])
+				continue;
+			tried_any = true;
 
-		if (comp_len_new < best_len && comp_len_new < huge_class_size) {
-			best_len = comp_len_new;
-			best_prio = prio;
+			zstrm = zcomp_stream_get(zram->comps[prio]);
+			src = kmap_atomic(page);
+			ret = zcomp_compress(zstrm, src, &comp_len_new);
+			kunmap_atomic(src);
+			zcomp_stream_put(zram->comps[prio]);
+			if (ret)
+				continue;
+
+			if (comp_len_new < best_len && comp_len_new < huge_class_size) {
+				best_len = comp_len_new;
+				best_prio = prio;
+			}
 		}
-	}
 
-	if (!best_prio) {
-		/* Nothing did better; do not revisit this slot. */
-		zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
-		return 0;
+		if (!best_prio) {
+			/* Only mark incompressible if at least one secondary ran. */
+			if (tried_any)
+				zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+			return 0;
+		}
 	}
 	if (threshold && best_len > threshold)
 		return 0;
@@ -1241,6 +1251,17 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 	if (!handle_new) {
 		zcomp_stream_put(zram->comps[best_prio]);
 		return 0;
+	}
+
+	{
+		unsigned long alloced_pages = zs_get_total_pages(zram->mem_pool);
+
+		update_used_max(zram, alloced_pages);
+		if (zram->limit_pages && alloced_pages > zram->limit_pages) {
+			zs_free(zram->mem_pool, handle_new);
+			zcomp_stream_put(zram->comps[best_prio]);
+			return -ENOMEM;
+		}
 	}
 
 	dst = zs_map_object(zram->mem_pool, handle_new, ZS_MM_WO);
