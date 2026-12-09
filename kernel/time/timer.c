@@ -1848,19 +1848,13 @@ void run_local_timers(void)
 	struct timer_base *base = this_cpu_ptr(&timer_bases[BASE_STD]);
 
 	hrtimer_run_queues();
-	/*
-	 * Raise the softirq only if timers are actually pending and expired.
-	 * Checking timers_pending first (instead of next_expiry alone) keeps
-	 * raise_softirq() off the idle fast path when no timer has fired; the
-	 * expiry test alone fires on every tick-scale idle transition at HZ=300
-	 * and drags cores out of deep C-states.
-	 */
-	if (!READ_ONCE(base->timers_pending) || time_before(jiffies, base->next_expiry)) {
+	/* Raise the softirq only if required. */
+	if (time_before(jiffies, base->next_expiry)) {
 		if (!IS_ENABLED(CONFIG_NO_HZ_COMMON))
 			return;
 		/* CPU is awake, so check the deferrable base. */
 		base++;
-		if (!READ_ONCE(base->timers_pending) || time_before(jiffies, base->next_expiry))
+		if (time_before(jiffies, base->next_expiry))
 			return;
 	}
 	raise_softirq(TIMER_SOFTIRQ);

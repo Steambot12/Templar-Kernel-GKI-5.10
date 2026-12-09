@@ -49,7 +49,6 @@
 #include <linux/moduleparam.h>
 #include <linux/uaccess.h>
 #include <linux/sched/isolation.h>
-#include <linux/sched/topology.h>
 #include <linux/nmi.h>
 #include <linux/kvm_para.h>
 
@@ -1388,74 +1387,12 @@ static bool is_chained_work(struct workqueue_struct *wq)
  * by wq_unbound_cpumask.  Otherwise, round robin among the allowed ones to
  * avoid perturbing sensitive tasks.
  */
-static unsigned long wq_little_cap_limit(void)
-{
-	unsigned long min_cap = ULONG_MAX;
-	int target;
-
-	for_each_cpu_and(target, wq_unbound_cpumask, cpu_online_mask) {
-		unsigned long cap = arch_scale_cpu_capacity(target);
-
-		if (cap < min_cap)
-			min_cap = cap;
-	}
-
-	return min_cap == ULONG_MAX ? 0 : min_cap + (min_cap >> 3);
-}
-
 static int wq_select_unbound_cpu(int cpu)
 {
 	static bool printed_dbg_warning;
 	int new_cpu;
 
 	if (likely(!wq_debug_force_rr_cpu)) {
-		/*
-		 * Linux 6.12 power-efficient enhancement:
-		 * If power-efficient workqueue is active, prefer running unbound
-		 * work on energy-efficient (LITTLE) CPUs rather than waking/keeping
-		 * big or prime cores awake.
-		 */
-		if (wq_power_efficient) {
-			unsigned long cap_limit = wq_little_cap_limit();
-			int target;
-			int fallback = -1;
-
-			if (cpumask_test_cpu(cpu, wq_unbound_cpumask) &&
-			    arch_scale_cpu_capacity(cpu) <= cap_limit)
-				return cpu;
-
-			/* Fast-path: find an idle LITTLE CPU */
-			for_each_cpu_and(target, wq_unbound_cpumask, cpu_online_mask) {
-				if (arch_scale_cpu_capacity(target) <= cap_limit) {
-					if (available_idle_cpu(target))
-						return target;
-					if (fallback < 0)
-						fallback = target;
-				}
-			}
-
-			/* Fallback: distribute evenly among online LITTLE CPUs to avoid CPU 0 hot-spotting */
-			if (fallback >= 0) {
-				static atomic_t wq_little_cursor = ATOMIC_INIT(0);
-				int count = 0, idx, pick = 0;
-
-				for_each_cpu_and(target, wq_unbound_cpumask, cpu_online_mask) {
-					if (arch_scale_cpu_capacity(target) <= cap_limit)
-						count++;
-				}
-				if (count > 1) {
-					idx = (unsigned int)atomic_inc_return(&wq_little_cursor) % count;
-					for_each_cpu_and(target, wq_unbound_cpumask, cpu_online_mask) {
-						if (arch_scale_cpu_capacity(target) <= cap_limit) {
-							if (pick++ == idx)
-								return target;
-						}
-					}
-				}
-				return fallback;
-			}
-		}
-
 		if (cpumask_test_cpu(cpu, wq_unbound_cpumask))
 			return cpu;
 	} else if (!printed_dbg_warning) {

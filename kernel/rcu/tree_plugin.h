@@ -2083,7 +2083,7 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 		lazy_ncbs = READ_ONCE(rdp->lazy_len);
 
 		if (bypass_ncbs && (lazy_ncbs == bypass_ncbs) &&
-		    (time_after(j, READ_ONCE(rdp->nocb_bypass_first) + rcu_get_jiffies_lazy_flush()) ||
+		    (time_after_eq(j, READ_ONCE(rdp->nocb_bypass_first) + rcu_get_jiffies_lazy_flush()) ||
 		     bypass_ncbs > 2 * qhimark)) {
 			flush_bypass = true;
 		} else if (bypass_ncbs && (lazy_ncbs != bypass_ncbs) &&
@@ -2162,8 +2162,10 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 	if (!rcu_nocb_poll) {
 		// If bypass list only has lazy CBs. Add a deferred lazy wake up.
 		if (lazy && !bypass) {
+			rcu_nocb_lock_irqsave(my_rdp, flags);
 			wake_nocb_gp_defer(my_rdp, RCU_NOCB_WAKE_LAZY,
 					   TPS("WakeLazyIsDeferred"));
+			rcu_nocb_unlock_irqrestore(my_rdp, flags);
 		// Otherwise add a deferred bypass wake up.
 		} else if (bypass) {
 			raw_spin_lock_irqsave(&my_rdp->nocb_gp_lock, flags);
@@ -2195,12 +2197,17 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 		raw_spin_lock_irqsave(&my_rdp->nocb_gp_lock, flags);
 		if (bypass)
 			del_timer(&my_rdp->nocb_bypass_timer);
-		if (my_rdp->nocb_defer_wakeup > RCU_NOCB_WAKE_NOT) {
-			WRITE_ONCE(my_rdp->nocb_defer_wakeup, RCU_NOCB_WAKE_NOT);
-			del_timer(&my_rdp->nocb_timer);
-		}
 		WRITE_ONCE(my_rdp->nocb_gp_sleep, true);
 		raw_spin_unlock_irqrestore(&my_rdp->nocb_gp_lock, flags);
+
+		if (READ_ONCE(my_rdp->nocb_defer_wakeup) == RCU_NOCB_WAKE_LAZY) {
+			rcu_nocb_lock_irqsave(my_rdp, flags);
+			if (my_rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_LAZY) {
+				WRITE_ONCE(my_rdp->nocb_defer_wakeup, RCU_NOCB_WAKE_NOT);
+				del_timer(&my_rdp->nocb_timer);
+			}
+			rcu_nocb_unlock_irqrestore(my_rdp, flags);
+		}
 	}
 	my_rdp->nocb_gp_seq = -1;
 	WARN_ON(signal_pending(current));
@@ -2381,8 +2388,16 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 			continue;
 		}
 		rcu_nocb_try_flush_bypass(rdp, jiffies);
-		wake_nocb_gp(rdp, false, flags);
-		count += _count;
+		{
+			int flushed = _count - READ_ONCE(rdp->lazy_len);
+
+			if (flushed > 0) {
+				wake_nocb_gp(rdp, false, flags);
+				count += flushed;
+			} else {
+				rcu_nocb_unlock_irqrestore(rdp, flags);
+			}
+		}
 		if (count >= sc->nr_to_scan)
 			break;
 	}
