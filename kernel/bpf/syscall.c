@@ -2034,6 +2034,23 @@ struct bpf_prog *bpf_prog_get_type_dev(u32 ufd, enum bpf_prog_type type,
 }
 EXPORT_SYMBOL_GPL(bpf_prog_get_type_dev);
 
+struct bpf_prog *bpf_prog_get_type_file(struct file *file,
+					enum bpf_prog_type type)
+{
+	struct bpf_prog *prog;
+
+	if (!file || IS_ERR(file) || file->f_op != &bpf_prog_fops)
+		return ERR_PTR(-EINVAL);
+
+	prog = file->private_data;
+	if (!prog || prog->type != type)
+		return ERR_PTR(-EINVAL);
+
+	bpf_prog_inc(prog);
+	return prog;
+}
+EXPORT_SYMBOL_GPL(bpf_prog_get_type_file);
+
 /* Initially all BPF programs could be loaded w/o specifying
  * expected_attach_type. Later for some of them specifying expected_attach_type
  * at load time became required so that program could be validated properly.

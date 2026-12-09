@@ -106,12 +106,15 @@ static inline int fsnotify_file(struct file *file, __u32 mask)
 			if (IS_ERR(lower_path.dentry))
 				return PTR_ERR(lower_path.dentry);
 
-			ret = fsnotify_parent(lower_path.dentry, mask,
-					      &lower_path, FSNOTIFY_EVENT_PATH);
-			path_put(&lower_path);
+			if (lower_path.dentry) {
+				ret = fsnotify_parent(lower_path.dentry, mask,
+						      &lower_path,
+						      FSNOTIFY_EVENT_PATH);
+				path_put(&lower_path);
 
-			if (ret)
-				return ret;
+				if (ret)
+					return ret;
+			}
 		}
 	}
 

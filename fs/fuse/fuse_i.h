@@ -1983,6 +1983,10 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 		err = finalize(&fa, args);				\
 		if (err)						\
 			fer.result = err;				\
+	} else if (initialized &&					\
+		   (fa.opcode & ~FUSE_PREFILTER) == FUSE_READDIR &&	\
+		   fa.out_args[1].value) {				\
+		free_page((unsigned long)fa.out_args[1].value);		\
 	}								\
 									\
 	fer;								\

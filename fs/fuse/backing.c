@@ -50,53 +50,11 @@ struct bpf_prog *fuse_get_bpf_prog(struct file *file)
 {
 	struct bpf_prog *bpf_prog = ERR_PTR(-EINVAL);
 
-       if (!file || IS_ERR(file))
-               return bpf_prog;
-	/**
-	 * Two ways of getting a bpf prog from another task's fd, since
-	 * bpf_prog_get_type_dev only works with an fd
-	 *
-	 * 1) Duplicate a little of the needed code. Requires access to
-	 *    bpf_prog_fops for validation, which is not exported for modules
-	 * 2) Insert the bpf_file object into a fd from the current task
-	 *    Stupidly complex, but I think OK, as security checks are not run
-	 *    during the existence of the handle
-	 *
-	 * Best would be to upstream 1) into kernel/bpf/syscall.c and export it
-	 * for use here. Failing that, we have to use 2, since fuse must be
-	 * compilable as a module.
-	 */
-#if 0
-	if (file->f_op != &bpf_prog_fops)
-		goto out;
+	if (!file || IS_ERR(file))
+		return bpf_prog;
 
-	bpf_prog = file->private_data;
-	if (bpf_prog->type == BPF_PROG_TYPE_FUSE)
-		bpf_prog_inc(bpf_prog);
-	else
-		bpf_prog = ERR_PTR(-EINVAL);
-
-#else
-	{
-		int task_fd = get_unused_fd_flags(file->f_flags);
-
-		if (task_fd < 0)
-			goto out;
-
-		fd_install(task_fd, file);
-
-		bpf_prog = bpf_prog_get_type_dev(task_fd, BPF_PROG_TYPE_FUSE,
-						 false);
-
-		/* Close the fd, which also closes the file */
-		__close_fd(current->files, task_fd);
-		file = NULL;
-	}
-#endif
-
-out:
-	if (file)
-		fput(file);
+	bpf_prog = bpf_prog_get_type_file(file, BPF_PROG_TYPE_FUSE);
+	fput(file);
 	return bpf_prog;
 }
 
@@ -157,12 +115,17 @@ int fuse_open_backing(struct fuse_bpf_args *fa,
 		break;
 
 	default:
+		fuse_file_free(ff);
+		file->private_data = NULL;
 		return -EINVAL;
 	}
 
 	retval = inode_permission(get_fuse_inode(inode)->backing_inode, mask);
-	if (retval)
+	if (retval) {
+		fuse_file_free(ff);
+		file->private_data = NULL;
 		return retval;
+	}
 
 	backing_file = dentry_open(&fd->backing_path,
 				   foi->flags,
@@ -278,18 +241,20 @@ int fuse_create_open_backing(
 	backing_dentry = lookup_one_len(fa->in_args[1].value,
 					dir_fuse_dentry->backing_path.dentry,
 					strlen(fa->in_args[1].value));
-	inode_unlock(dir_fuse_inode->backing_inode);
-
-	if (IS_ERR(backing_dentry))
+	if (IS_ERR(backing_dentry)) {
+		inode_unlock(dir_fuse_inode->backing_inode);
 		return PTR_ERR(backing_dentry);
+	}
 
 	if (d_really_is_positive(backing_dentry)) {
+		inode_unlock(dir_fuse_inode->backing_inode);
 		err = -EIO;
 		goto out;
 	}
 
 	err = vfs_create(dir_fuse_inode->backing_inode, backing_dentry,
 			 fci->mode, true);
+	inode_unlock(dir_fuse_inode->backing_inode);
 	if (err)
 		goto out;
 
@@ -944,15 +909,16 @@ int fuse_file_write_iter_initialize(
 		.fwi.size = from->count,
 	};
 
-	/* TODO we can't assume 'from' is a kvec */
 	*fa = (struct fuse_bpf_args) {
 		.opcode = FUSE_WRITE,
 		.nodeid = ff->nodeid,
 		.in_numargs = 2,
 		.in_args[0].size = sizeof(fwio->fwi),
 		.in_args[0].value = &fwio->fwi,
-		.in_args[1].size = fwio->fwi.size,
-		.in_args[1].value = from->kvec->iov_base,
+		.in_args[1].size = (iov_iter_is_kvec(from) && from->count) ?
+				   fwio->fwi.size : 0,
+		.in_args[1].value = (iov_iter_is_kvec(from) && from->count) ?
+				    from->kvec->iov_base : NULL,
 		.out_numargs = 1,
 		.out_args[0].size = sizeof(fwio->fwio),
 		.out_args[0].value = &fwio->fwio,
@@ -1270,6 +1236,7 @@ int fuse_handle_bpf_prog(struct fuse_entry_bpf *feb, struct inode *parent,
 	case FUSE_ACTION_REPLACE: {
 		struct file *bpf_file = feb->bpf_file;
 
+		feb->bpf_file = NULL;
 		if (!bpf_file)
 			return -EINVAL;
 		if (IS_ERR(bpf_file))
@@ -1357,6 +1324,10 @@ out:
 	iput(inode);
 	if (feb->backing_file)
 		fput(feb->backing_file);
+	if (feb->bpf_file) {
+		fput(feb->bpf_file);
+		feb->bpf_file = NULL;
+	}
 	return ret;
 }
 
@@ -1460,9 +1431,9 @@ int fuse_mknod_backing(
 		 */
 		goto out;
 	}
-	inode = fuse_iget_backing(dir->i_sb, fuse_inode->nodeid, backing_inode);
-	if (IS_ERR(inode)) {
-		err = PTR_ERR(inode);
+	inode = fuse_iget_backing(dir->i_sb, 0, backing_path.dentry->d_inode);
+	if (IS_ERR_OR_NULL(inode)) {
+		err = inode ? PTR_ERR(inode) : -ENOMEM;
 		goto out;
 	}
 	d_instantiate(entry, inode);
@@ -1541,8 +1512,8 @@ int fuse_mkdir_backing(
 	}
 	inode = fuse_iget_backing(dir_inode->i_sb, 0,
 				  backing_path.dentry->d_inode);
-	if (IS_ERR(inode)) {
-		err = PTR_ERR(inode);
+	if (IS_ERR_OR_NULL(inode)) {
+		err = inode ? PTR_ERR(inode) : -ENOMEM;
 		goto out;
 	}
 	d_instantiate(entry, inode);
@@ -1659,11 +1630,11 @@ static int fuse_rename_backing_common(
 	trap = lock_rename(old_backing_dir_dentry, new_backing_dir_dentry);
 	if (trap == old_backing_dentry) {
 		err = -EINVAL;
-		goto put_parents;
+		goto unlock;
 	}
 	if (trap == new_backing_dentry) {
 		err = -ENOTEMPTY;
-		goto put_parents;
+		goto unlock;
 	}
 	err = vfs_rename(d_inode(old_backing_dir_dentry), old_backing_dentry,
 			 d_inode(new_backing_dir_dentry), new_backing_dentry,
@@ -1676,7 +1647,6 @@ static int fuse_rename_backing_common(
 	fsstack_copy_attr_all(d_inode(oldent), d_inode(old_backing_dentry));
 unlock:
 	unlock_rename(old_backing_dir_dentry, new_backing_dir_dentry);
-put_parents:
 	dput(new_backing_dir_dentry);
 	dput(old_backing_dir_dentry);
 put_new_path:
@@ -1891,9 +1861,10 @@ int fuse_link_backing(struct fuse_bpf_args *fa, struct dentry *entry,
 		goto out;
 	}
 
-	fuse_new_inode = fuse_iget_backing(dir->i_sb, fuse_dir_inode->nodeid, backing_dir_inode);
-	if (IS_ERR(fuse_new_inode)) {
-		err = PTR_ERR(fuse_new_inode);
+	fuse_new_inode = fuse_iget_backing(dir->i_sb, 0,
+					   backing_new_path.dentry->d_inode);
+	if (IS_ERR_OR_NULL(fuse_new_inode)) {
+		err = fuse_new_inode ? PTR_ERR(fuse_new_inode) : -ENOMEM;
 		goto out;
 	}
 	d_instantiate(newent, fuse_new_inode);
@@ -2119,8 +2090,7 @@ int fuse_statfs_initialize(
 		.nodeid = get_node_id(d_inode(dentry)),
 		.opcode = FUSE_STATFS,
 		.out_numargs = 1,
-		.out_numargs = 1,
-		.out_args[0].size = sizeof(fso),
+		.out_args[0].size = sizeof(*fso),
 		.out_args[0].value = fso,
 	};
 
@@ -2279,9 +2249,9 @@ int fuse_symlink_backing(
 		 */
 		goto out;
 	}
-	inode = fuse_iget_backing(dir->i_sb, fuse_inode->nodeid, backing_inode);
-	if (IS_ERR(inode)) {
-		err = PTR_ERR(inode);
+	inode = fuse_iget_backing(dir->i_sb, 0, backing_path.dentry->d_inode);
+	if (IS_ERR_OR_NULL(inode)) {
+		err = inode ? PTR_ERR(inode) : -ENOMEM;
 		goto out;
 	}
 	d_instantiate(entry, inode);
@@ -2442,7 +2412,8 @@ void *fuse_readdir_finalize(struct fuse_bpf_args *fa,
 		err = -EINVAL;
 
 	ctx->pos = fro->offset;
-	backing_dir->f_pos = fro->offset;
+	if (backing_dir)
+		backing_dir->f_pos = fro->offset;
 
 	free_page((unsigned long) fa->out_args[1].value);
 	return ERR_PTR(err);
