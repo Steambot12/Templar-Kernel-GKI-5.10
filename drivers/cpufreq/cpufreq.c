@@ -742,7 +742,7 @@ static ssize_t show_cpuinfo_avg_freq(struct cpufreq_policy *policy,
 
 	if (avg_freq > 0)
 		return sprintf(buf, "%u\n", avg_freq);
-	return -EAGAIN;
+	return avg_freq < 0 ? avg_freq : -EAGAIN;
 }
 
 /*

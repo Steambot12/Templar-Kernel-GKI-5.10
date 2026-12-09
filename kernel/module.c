@@ -3575,14 +3575,24 @@ static char *custom_module_blacklist[] = {
 #endif
 };
 
+static bool builtin_blacklisted(const char *module_name)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(custom_module_blacklist); i++)
+		if (!strcmp(module_name, custom_module_blacklist[i]))
+			return true;
+
+	return false;
+}
+
 static bool blacklisted(const char *module_name)
 {
 	const char *p;
 	size_t len;
-	int i;
 
 	if (!module_blacklist)
-		goto custom_blacklist;
+		return false;
 
 	for (p = module_blacklist; *p; p += len) {
 		len = strcspn(p, ",");
@@ -3591,11 +3601,6 @@ static bool blacklisted(const char *module_name)
 		if (p[len] == ',')
 			len++;
 	}
-
-custom_blacklist:
-	for (i = 0; i < ARRAY_SIZE(custom_module_blacklist); i++)
-		if (!strcmp(module_name, custom_module_blacklist[i]))
-			return true;
 
 	return false;
 }
@@ -4041,11 +4046,22 @@ static int load_module(struct load_info *info, const char __user *uargs,
 		goto free_copy;
 
 	/*
+	 * Built-in replacements (zram/zsmalloc/adios) must return 0 so Android
+	 * first-stage/second-stage init modprobe does not abort boot when
+	 * vendor modules.load attempts to load them. Explicit cmdline
+	 * module_blacklist= entries still fail with -EPERM.
+	 */
+	if (builtin_blacklisted(info->name)) {
+		pr_info("Module %s is built-in, skipping load\n", info->name);
+		goto free_copy;
+	}
+
+	/*
 	 * Now that we know we have the correct module name, check
 	 * if it's blacklisted.
 	 */
 	if (blacklisted(info->name)) {
-		// err = -EPERM;
+		err = -EPERM;
 		pr_err("Module %s is blacklisted\n", info->name);
 		goto free_copy;
 	}

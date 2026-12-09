@@ -422,7 +422,7 @@ struct tcp_sock {
 	struct saved_syn *saved_syn;
 
 	/* BBRv3 congestion control state (dynamically allocated, KMI-safe) */
-	void *bbr_v3_state;
+	ANDROID_KABI_USE(1, void *bbr_v3_state);
 };
 
 enum tsq_enum {
