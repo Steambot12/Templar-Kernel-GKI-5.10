@@ -922,6 +922,8 @@ static u32 inherit_from_thread_group(struct task_struct *p,
 	return max(total / count, leader->se.burst_penalty);
 }
 
+static inline u64 calc_delta_fair(u64 delta, struct sched_entity *se);
+
 void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 		    u64 clone_flags, u64 now)
 {
@@ -954,14 +956,19 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 		se->prev_burst_penalty =
 			inherit_from_thread_group(p, leader);
 	} else if (static_branch_likely(&sched_burst_inherit_key)) {
-		u32 inherited = static_branch_likely(
+		u32 inherited;
+
+		read_lock(&tasklist_lock);
+		inherited = static_branch_likely(
 			&sched_burst_ancestor_key) ?
 			inherit_from_ancestor_hub(parent, clone_flags) :
 			inherit_from_parent(parent, clone_flags);
+		read_unlock(&tasklist_lock);
 
 		se->prev_burst_penalty = inherited;
 	}
 	apply_burst_penalty(se, p);
+	se->deadline = se->vruntime + calc_delta_fair(se->slice, se);
 	rcu_read_unlock();
 }
 
@@ -998,6 +1005,8 @@ void __init sched_init_bore(void)
  * task_rq_lock() so the rq cannot change under us. update_rq_clock() is
  * required because reweight_entity() -> update_curr() reads rq_clock_task().
  */
+static DEFINE_MUTEX(bore_sysctl_mutex);
+
 static void reset_task_weights_bore(void)
 {
 	struct task_struct *g, *p;
@@ -1006,12 +1015,11 @@ static void reset_task_weights_bore(void)
 
 	read_lock(&tasklist_lock);
 	for_each_process_thread(g, p) {
-		if (p->sched_class != &fair_sched_class)
-			continue;
-
 		rq = task_rq_lock(p, &rf);
-		update_rq_clock(rq);
-		reweight_task_by_prio(p, effective_prio_bore(p));
+		if (p->sched_class == &fair_sched_class) {
+			update_rq_clock(rq);
+			reweight_task_by_prio(p, effective_prio_bore(p));
+		}
 		task_rq_unlock(rq, p, &rf);
 	}
 	read_unlock(&tasklist_lock);
@@ -1020,19 +1028,21 @@ static void reset_task_weights_bore(void)
 int sched_bore_update_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	int ret;
 
-	if (ret || !write)
-		return ret;
+	mutex_lock(&bore_sysctl_mutex);
+	ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		if (sched_bore)
+			static_branch_enable(&sched_bore_key);
+		else
+			static_branch_disable(&sched_bore_key);
 
-	if (sched_bore)
-		static_branch_enable(&sched_bore_key);
-	else
-		static_branch_disable(&sched_bore_key);
+		reset_task_weights_bore();
+	}
+	mutex_unlock(&bore_sysctl_mutex);
 
-	reset_task_weights_bore();
-
-	return 0;
+	return ret;
 }
 
 static void update_inherit_type(void)
@@ -1055,51 +1065,56 @@ static void update_inherit_type(void)
 int sched_burst_inherit_type_update_handler(struct ctl_table *table,
 		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	int ret;
 
-	if (ret || !write)
-		return ret;
+	mutex_lock(&bore_sysctl_mutex);
+	ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write)
+		update_inherit_type();
+	mutex_unlock(&bore_sysctl_mutex);
 
-	update_inherit_type();
-
-	return 0;
+	return ret;
 }
 
 int sched_burst_protect_slice_lv_update_handler(struct ctl_table *table,
 		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	int ret;
 
-	if (ret || !write)
-		return ret;
+	mutex_lock(&bore_sysctl_mutex);
+	ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		if (sched_burst_protect_slice_lv >= 1)
+			static_branch_enable(&sched_burst_protect_slice_cond_key);
+		else
+			static_branch_disable(&sched_burst_protect_slice_cond_key);
 
-	if (sched_burst_protect_slice_lv >= 1)
-		static_branch_enable(&sched_burst_protect_slice_cond_key);
-	else
-		static_branch_disable(&sched_burst_protect_slice_cond_key);
+		if (sched_burst_protect_slice_lv >= 2)
+			static_branch_enable(&sched_burst_protect_slice_prefer_key);
+		else
+			static_branch_disable(&sched_burst_protect_slice_prefer_key);
+	}
+	mutex_unlock(&bore_sysctl_mutex);
 
-	if (sched_burst_protect_slice_lv >= 2)
-		static_branch_enable(&sched_burst_protect_slice_prefer_key);
-	else
-		static_branch_disable(&sched_burst_protect_slice_prefer_key);
-
-	return 0;
+	return ret;
 }
 
 int sched_credit_cap_us_update_handler(struct ctl_table *table,
 		int write, void __user *buffer, size_t *lenp, loff_t *ppos)
 {
-	int ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+	int ret;
 
-	if (ret || !write)
-		return ret;
+	mutex_lock(&bore_sysctl_mutex);
+	ret = proc_douintvec_minmax(table, write, buffer, lenp, ppos);
+	if (!ret && write) {
+		if (sched_credit_cap_us)
+			static_branch_enable(&sched_credit_key);
+		else
+			static_branch_disable(&sched_credit_key);
+	}
+	mutex_unlock(&bore_sysctl_mutex);
 
-	if (sched_credit_cap_us)
-		static_branch_enable(&sched_credit_key);
-	else
-		static_branch_disable(&sched_credit_key);
-
-	return 0;
+	return ret;
 }
 #endif // CONFIG_SCHED_BORE
 
@@ -3922,25 +3937,30 @@ static void reweight_eevdf(struct sched_entity *se, u64 avruntime,
 			   unsigned long weight)
 {
 	unsigned long old_weight = se->load.weight;	/* read BEFORE update_load_set */
+	u64 old_vruntime = se->vruntime;
+	s64 limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
 	s64 vlag, vslice;
 
-	if (avruntime != se->vruntime) {
-		s64 limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
-
+	if (avruntime != old_vruntime) {
 		/*
 		 * Match entity_lag(): bound the lag before rescaling. BORE
 		 * reweights on every burst-penalty change, so an unbounded lag
 		 * would both amplify the vruntime jump and risk overflowing the
 		 * s64 multiply below.
 		 */
-		vlag = clamp((s64)(avruntime - se->vruntime), -limit, limit);
+		vlag = clamp((s64)(avruntime - old_vruntime), -limit, limit);
 		vlag = div_s64(vlag * old_weight, weight);
 		se->vruntime = avruntime - vlag;
 	}
 
-	vslice = (s64)(se->deadline - avruntime);
+	/*
+	 * Rescale remaining virtual slice relative to se->vruntime (not
+	 * avruntime) and bound it to +/-limit so clamping vlag above can
+	 * never invert se->deadline before se->vruntime or overflow s64.
+	 */
+	vslice = clamp((s64)(se->deadline - old_vruntime), -limit, limit);
 	vslice = div_s64(vslice * old_weight, weight);
-	se->deadline = avruntime + vslice;
+	se->deadline = se->vruntime + vslice;
 }
 
 static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
@@ -5407,10 +5427,16 @@ enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 	update_load_avg(cfs_rq, se, UPDATE_TG | DO_ATTACH);
 	se_update_runnable(se);
 	update_cfs_group(se);
-	account_entity_enqueue(cfs_rq, se);
 
+	/*
+	 * Place the waking entity BEFORE account_entity_enqueue() so
+	 * cfs_rq->nr_running reflects only pre-existing tasks and an idle
+	 * runqueue does not enter PLACE_LAG with load == 0.
+	 */
 	if (flags & ENQUEUE_WAKEUP)
 		place_entity(cfs_rq, se, 0);
+
+	account_entity_enqueue(cfs_rq, se);
 	/* Entity has migrated, no longer consider this task hot */
 	if (flags & ENQUEUE_MIGRATED)
 		se->exec_start = 0;
@@ -8628,6 +8654,18 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	return;
 
 preempt:
+	/*
+	 * Break RUN_TO_PARITY protection on curr's entity chain so
+	 * __pick_eevdf() honors this wakeup preemption on __schedule().
+	 */
+	if (sched_feat(RUN_TO_PARITY) && se) {
+		struct sched_entity *cse = se;
+
+		for_each_sched_entity(cse) {
+			if (cse->vlag == cse->deadline)
+				cse->vlag = cse->deadline - 1;
+		}
+	}
 	resched_curr(rq);
 	/*
 	 * Only set the backward buddy when the current task is still
@@ -9848,10 +9886,12 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 	if (static_branch_unlikely(&sched_asym_cpucapacity)) {
 		unsigned long therm = thermal_load_avg(rq);
 		unsigned long inv_cap = capacity_orig > therm ? capacity_orig - therm : 0;
-		struct perf_domain *pd = rcu_dereference(rq->rd->pd);
+		struct perf_domain *pd;
 
 		rq->cpu_capacity_inverted = 0;
 
+		rcu_read_lock();
+		pd = rcu_dereference(rq->rd->pd);
 		for (; pd; pd = pd->next) {
 			struct cpumask *pd_span = perf_domain_span(pd);
 			unsigned long pd_cap_orig, pd_therm, pd_cap;
@@ -9881,6 +9921,7 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 				break;
 			}
 		}
+		rcu_read_unlock();
 	}
 
 	trace_sched_cpu_capacity_tp(rq);
