@@ -122,8 +122,8 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (UI thread, RenderThread, hwuiTask); also passed to the
  * android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 1000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 250000UL;
 
@@ -5326,8 +5326,17 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 	    entity_is_task(se) && !initial) {
 		u64 credit = bore_credit_ns(task_of(se));
 
-		if (credit && se->deadline > credit)
+		if (credit) {
+			/*
+			 * Scale wall-time sleep credit into virtual time and
+			 * bound it to half of vslice so negative-nice tasks
+			 * (UI/RenderThread, CFS audio) never invert
+			 * se->deadline <= se->vruntime on wakeup.
+			 */
+			credit = calc_delta_fair(credit, se);
+			credit = min_t(u64, credit, vslice >> 1);
 			se->deadline -= credit;
+		}
 	}
 #endif /* CONFIG_SCHED_BORE */
 
@@ -7629,33 +7638,43 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 					idle_get_state(cpu_rq(cpu));
 				unsigned int exit_lat =
 					idle ? idle->exit_latency : 0;
-				bool fit_shallow_big =
-					fit_cpu >= 0 &&
-					fit_cap > big_cap_thresh &&
-					fit_exit_lat <= 100;
-				bool cur_shallow_big =
-					cpu_cap > big_cap_thresh &&
-					exit_lat <= 100;
 				/*
-				 * Prefer fitting Big cores over Prime when
-				 * both are shallow-idle so Prime stays
-				 * reserved for genuinely Prime-sized threads
-				 * instead of burning extra Wattage on medium
-				 * boosted helpers.
+				 * Explicit tier ranking for boosted wakeups:
+				 *   4: shallow-idle Big (>60% && <max)
+				 *   3: shallow-idle Prime / 2-cluster Big (>60%)
+				 *   2: deeper-idle Big (>60% && <max)
+				 *   1: deeper-idle Prime / 2-cluster Big (>60%)
+				 *   0: LITTLE (<=60%)
+				 * Works uniformly on 2-cluster and 3-cluster
+				 * SoCs and never traps boosted tasks on LITTLE
+				 * when Big/Prime cores are in C1/C2 (>100us).
 				 */
-				bool fit_mid_big = fit_shallow_big &&
-						   fit_cap < max_cap;
-				bool cur_mid_big = cur_shallow_big &&
-						   cpu_cap < max_cap;
+				int cur_tier = 0, fit_tier = -1;
+
+				if (cpu_cap > big_cap_thresh) {
+					bool is_mid = cpu_cap < max_cap;
+					bool is_shallow = exit_lat <= 100;
+
+					cur_tier = (is_shallow ? 3 : 1) + (is_mid ? 1 : 0);
+				}
+				if (fit_cpu >= 0) {
+					if (fit_cap > big_cap_thresh) {
+						bool is_mid = fit_cap < max_cap;
+						bool is_shallow = fit_exit_lat <= 100;
+
+						fit_tier = (is_shallow ? 3 : 1) + (is_mid ? 1 : 0);
+					} else {
+						fit_tier = 0;
+					}
+				}
 
 				if (fit_cpu < 0 ||
-				    (cur_mid_big && !fit_mid_big) ||
-				    (cur_mid_big == fit_mid_big &&
-				     ((cur_shallow_big && !fit_shallow_big) ||
-				      ((cur_shallow_big == fit_shallow_big) &&
-				       (cpu_cap < fit_cap ||
-					(cpu_cap == fit_cap &&
-					 exit_lat < fit_exit_lat)))))) {
+				    cur_tier > fit_tier ||
+				    (cur_tier == fit_tier &&
+				     (exit_lat < fit_exit_lat ||
+				      (exit_lat == fit_exit_lat &&
+				       (cur_tier > 0 ? (cpu_cap < fit_cap) :
+						       (cpu_cap > fit_cap)))))) {
 					fit_cap = cpu_cap;
 					fit_exit_lat = exit_lat;
 					fit_cpu = cpu;
@@ -8325,14 +8344,14 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					 * threads.
 					 */
 					if (active_boosted_ls) {
-						bool cur_big = cpu_cap > min_pd_cap &&
-							       cpu_cap < rd->max_cpu_capacity;
-						bool best_big = target_cap > min_pd_cap &&
-								target_cap < rd->max_cpu_capacity;
+						int cur_tier = (cpu_cap > min_pd_cap) ?
+							((cpu_cap < rd->max_cpu_capacity) ? 2 : 1) : 0;
+						int best_tier = (target_cap > min_pd_cap) ?
+							((target_cap < rd->max_cpu_capacity) ? 2 : 1) : 0;
 
-						if (best_big && !cur_big)
+						if (cur_tier < best_tier)
 							continue;
-						if (cur_big == best_big &&
+						if (cur_tier == best_tier &&
 						    cpu_cap > target_cap)
 							continue;
 					} else if (cpu_cap > target_cap) {

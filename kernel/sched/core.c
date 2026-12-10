@@ -951,14 +951,13 @@ unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
  * above.
  */
 /*
- * Mobile default: leave RT uclamp_min unclamped (0).  Android's audio,
- * vsync and haptic RT tasks run on SCHED_SPORADIC/SCHED_DEADLINE with
- * short bursts; a default util_min floor of SCHED_CAPACITY_SCALE (1024,
- * the upstream value) would pin them near 100% capacity and block deep
- * sleep plus keep frequency floors high during screen-off.  Raise it via
- * /proc/sys/kernel/sched_sched_uclamp_util_min_rt_default if needed.
+ * Mobile default: 128 (SCHED_CAPACITY_SCALE / 8) fits inside LITTLE on all
+ * Qualcomm/MediaTek SoCs (so RT audio/vsync never falsely wakes Big/Prime
+ * during screen-off idle), while preventing SCHED_FIFO AudioFlinger/FastMixer
+ * and BT A2DP threads from being starved at Fmin during lockscreen playback.
+ * Runtime-tunable via /proc/sys/kernel/sched_util_clamp_min_rt_default.
  */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = 0;
+unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE / 8;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
