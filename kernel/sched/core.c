@@ -951,13 +951,14 @@ unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
  * above.
  */
 /*
- * Mobile default: 128 (SCHED_CAPACITY_SCALE / 8) fits inside LITTLE on all
- * Qualcomm/MediaTek SoCs (so RT audio/vsync never falsely wakes Big/Prime
- * during screen-off idle), while preventing SCHED_FIFO AudioFlinger/FastMixer
- * and BT A2DP threads from being starved at Fmin during lockscreen playback.
- * Runtime-tunable via /proc/sys/kernel/sched_util_clamp_min_rt_default.
+ * Mobile default: 192 (18.75% of Prime, ~45-75% of LITTLE) fits inside LITTLE
+ * on all Qualcomm/MediaTek SoCs (so RT audio/vsync never falsely wakes
+ * Big/Prime during screen-off idle), while giving WALT/Vorpal/schedutil crisp
+ * frequency headroom for SCHED_FIFO AudioFlinger/FastMixer and BT A2DP threads
+ * during lockscreen playback. Runtime-tunable via
+ * /proc/sys/kernel/sched_util_clamp_min_rt_default.
  */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE / 8;
+unsigned int sysctl_sched_uclamp_util_min_rt_default = (SCHED_CAPACITY_SCALE * 3) / 16;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
@@ -8055,12 +8056,6 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 		const char *name = (css->cgroup && css->cgroup->kn) ?
 					css->cgroup->kn->name : NULL;
 		bool is_top_app = name && !strcmp(name, "top-app");
-		bool is_bg = name && (!strcmp(name, "background") ||
-				      !strcmp(name, "system-background"));
-
-		/* static_branch_enable() may sleep; acquire before locks/RCU. */
-		if (is_bg)
-			static_branch_enable(&sched_uclamp_used);
 
 		/* Propagate the effective uclamp value for the new group */
 		mutex_lock(&uclamp_mutex);
@@ -8071,12 +8066,11 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 			 * Foreground UI app: mark latency-sensitive so EAS targets the lowest
 			 * exit-latency idle CPU immediately without synthetic clamp floor inflating
 			 * idle utilization or delaying deep sleep.
+			 * Leave background/system-background uclamp.max to Android's own
+			 * task_profiles.json so lockscreen music/codec/Bluetooth threads are
+			 * never hard-throttled to 30% under WALT or other governors.
 			 */
 			tg->latency_sensitive = 1;
-		} else if (is_bg) {
-			/* Background work: capped to avoid burning power and heating CPU */
-			uclamp_se_set(&tg->uclamp_req[UCLAMP_MAX], 307, false);
-			tg->uclamp_pct[UCLAMP_MAX] = 3000;
 		}
 
 		cpu_util_update_eff(css);
