@@ -2111,11 +2111,6 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 				bypass = true;
 		}
 		rnp = rdp->mynode;
-		if (bypass) {  // Avoid race with first bypass CB.
-			WRITE_ONCE(my_rdp->nocb_defer_wakeup,
-				   RCU_NOCB_WAKE_NOT);
-			del_timer(&my_rdp->nocb_timer);
-		}
 		// Advance callbacks if helpful and low contention.
 		needwake_gp = false;
 		if (!rcu_segcblist_restempty(&rdp->cblist,
@@ -2168,6 +2163,13 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 			rcu_nocb_unlock_irqrestore(my_rdp, flags);
 		// Otherwise add a deferred bypass wake up.
 		} else if (bypass) {
+			rcu_nocb_lock_irqsave(my_rdp, flags);
+			if (READ_ONCE(my_rdp->nocb_defer_wakeup) == RCU_NOCB_WAKE_LAZY) {
+				WRITE_ONCE(my_rdp->nocb_defer_wakeup,
+					   RCU_NOCB_WAKE_NOT);
+				del_timer(&my_rdp->nocb_timer);
+			}
+			rcu_nocb_unlock_irqrestore(my_rdp, flags);
 			raw_spin_lock_irqsave(&my_rdp->nocb_gp_lock, flags);
 			mod_timer(&my_rdp->nocb_bypass_timer, j + 2);
 			raw_spin_unlock_irqrestore(&my_rdp->nocb_gp_lock, flags);

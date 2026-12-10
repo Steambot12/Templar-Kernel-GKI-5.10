@@ -196,7 +196,7 @@ bad_bmap:
 	goto out;
 }
 
-static DEFINE_SPINLOCK(kcompress_fifo_lock);
+DEFINE_SPINLOCK(kcompress_fifo_lock);
 
 static bool swap_sched_async_compress(struct page *page)
 {
@@ -223,7 +223,8 @@ static bool swap_sched_async_compress(struct page *page)
 		 */
 		get_page(page);
 		spin_lock_irqsave(&kcompress_fifo_lock, flags);
-		if (kfifo_avail(&kcompress_data[node_id].kcompress_fifo) >= sizeof(page) &&
+		if (kcompress_data[node_id].kcompressd &&
+		    kfifo_avail(&kcompress_data[node_id].kcompress_fifo) >= sizeof(page) &&
 		    kfifo_in(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page)))
 			queued = true;
 		spin_unlock_irqrestore(&kcompress_fifo_lock, flags);
