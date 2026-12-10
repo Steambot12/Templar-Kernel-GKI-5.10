@@ -123,9 +123,13 @@ static bool nm_resolve_rule_from_leaf(struct nm_leaf *leaf, uid_t fsuid, struct 
     out->this_dir = (rule->flags & NM_FLAG_IS_DIR) ? leaf->this_dir : NULL;
     out->key = (unsigned long)(out->this_dir ? (void *)out->this_dir : (void *)leaf);
     out->leaf = (rule->flags & (NM_FLAG_IS_DIR | NM_FLAG_WHITEOUT)) ? NULL : leaf;
-    if (out->leaf) atomic_inc(&out->leaf->refs);
+    if (out->leaf && !atomic_inc_not_zero(&out->leaf->refs))
+        return false;
+    if (out->this_dir && !atomic_inc_not_zero(&out->this_dir->refs)) {
+        if (out->leaf) nm_leaf_put(out->leaf);
+        return false;
+    }
     if (out->r_path.dentry) path_get(&out->r_path);
-    if (out->this_dir) atomic_inc(&out->this_dir->refs);
     return true;
 }
 
@@ -870,8 +874,8 @@ static int nm_mmap(struct file *file, struct vm_area_struct *vma)
         vma->vm_file = file;
         fput(real_file);
     } else {
-        fput(file);
         nm_clear_inode_private(file_inode(file));
+        fput(file);
     }
     return ret;
 }
@@ -1506,30 +1510,43 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     rcu_read_unlock();
 }
 
+static void nm_clear_dentry_dop_locked(struct dentry *dentry)
+{
+    const struct dentry_operations *dop = dentry->d_op;
+    const struct dentry_operations *orig = NULL;
+
+    if (dop && dop->d_revalidate == nm_d_revalidate) {
+        if (dop != &nm_dops)
+            orig = nm_get_orig_dops(container_of(dop, struct nm_dir_ops, fake_dops));
+        if (orig) {
+            dentry->d_op = orig;
+            if (!orig->d_revalidate)
+                dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+        } else {
+            dentry->d_op = NULL;
+            dentry->d_flags &= ~(DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE |
+                                 DCACHE_OP_DELETE | DCACHE_OP_PRUNE |
+                                 DCACHE_OP_HASH | DCACHE_OP_COMPARE | DCACHE_OP_REAL | DCACHE_DONTCACHE);
+        }
+    }
+}
+
 static void nm_clear_dops_sb(struct super_block *sb)
 {
     struct inode *inode;
-    struct dentry *dentry;
+    struct dentry *dentry, *child;
     spin_lock(&sb->s_inode_list_lock);
     list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
         bool is_virtual = nm_inode_is_virtual(inode);
         spin_lock(&inode->i_lock);
         for_each_alias(dentry, inode) {
-            const struct dentry_operations *dop, *orig = NULL;
             spin_lock(&dentry->d_lock);
-            dop = dentry->d_op;
-            if (dop && dop->d_revalidate == nm_d_revalidate) {
-                if (dop != &nm_dops)
-                    orig = nm_get_orig_dops(container_of(dop, struct nm_dir_ops, fake_dops));
-                if (orig) {
-                    dentry->d_op = orig;
-                    if (!orig->d_revalidate)
-                        dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
-                } else {
-                    dentry->d_op = NULL;
-                    dentry->d_flags &= ~(DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE |
-                                         DCACHE_OP_DELETE | DCACHE_OP_PRUNE |
-                                         DCACHE_OP_HASH | DCACHE_OP_COMPARE | DCACHE_OP_REAL | DCACHE_DONTCACHE);
+            nm_clear_dentry_dop_locked(dentry);
+            if (S_ISDIR(inode->i_mode)) {
+                list_for_each_entry(child, &dentry->d_subdirs, d_child) {
+                    spin_lock_nested(&child->d_lock, DENTRY_D_LOCK_NESTED);
+                    nm_clear_dentry_dop_locked(child);
+                    spin_unlock(&child->d_lock);
                 }
             }
             spin_unlock(&dentry->d_lock);
@@ -2036,8 +2053,7 @@ static int nm_generate_virtual_topology(struct nm_leaf *target, unsigned int uid
     hlist_for_each_entry_safe(parent, h_tmp, &pending, ht_node) {
         hlist_del(&parent->ht_node);
         if (!err) hash_add(nm_leaves_ht, &parent->ht_node, parent->v_hash);
-        else {
-            nm_delete_child_locked(parent, false);
+        else if (!IS_ERR(nm_delete_child_locked(parent, false))) {
             nm_retire_leaf_locked(parent);
         }
     }
@@ -2158,8 +2174,8 @@ static int nm_add_rule_locked(const char *v_path, const char *r_path, u16 v_len,
         if (leaf->this_dir && !READ_ONCE(leaf->this_dir->owner))
             smp_store_release(&leaf->this_dir->owner, leaf);
         if ((err = nm_generate_virtual_topology(leaf, uid))) {
-            nm_delete_child_locked(leaf, false);
-            nm_retire_leaf_locked(leaf);
+            if (!IS_ERR(nm_delete_child_locked(leaf, false)))
+                nm_retire_leaf_locked(leaf);
             return err;
         }
         hash_add(nm_leaves_ht, &leaf->ht_node, leaf->v_hash);

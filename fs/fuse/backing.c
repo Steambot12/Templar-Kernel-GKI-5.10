@@ -495,7 +495,7 @@ int fuse_copy_file_range_backing(struct fuse_bpf_args *fa, struct file *file_in,
 	struct file *backing_file_out = fuse_file_out->backing_file;
 
 	/* TODO: Handle changing of in/out files */
-	if (backing_file_out)
+	if (backing_file_in && backing_file_out)
 		return vfs_copy_file_range(backing_file_in, fci->off_in, backing_file_out,
 					   fci->off_out, fci->len, fci->flags);
 	else
@@ -539,6 +539,9 @@ int fuse_fsync_backing(struct fuse_bpf_args *fa,
 	struct file *backing_file = fuse_file->backing_file;
 	const struct fuse_fsync_in *ffi = fa->in_args[0].value;
 	int new_datasync = (ffi->fsync_flags & FUSE_FSYNC_FDATASYNC) ? 1 : 0;
+
+	if (!backing_file)
+		return -EBADF;
 
 	return vfs_fsync(backing_file, new_datasync);
 }
@@ -604,8 +607,17 @@ int fuse_getxattr_backing(struct fuse_bpf_args *fa,
 		struct dentry *dentry, const char *name, void *value,
 		size_t size)
 {
-	ssize_t ret = vfs_getxattr(get_fuse_dentry(dentry)->backing_path.dentry,
-				   fa->in_args[1].value, value, size);
+	struct path backing_path;
+	ssize_t ret;
+
+	get_fuse_backing_path(dentry, &backing_path);
+	if (!backing_path.dentry)
+		return -ENOENT;
+
+	ret = vfs_getxattr(backing_path.dentry, fa->in_args[1].value, value, size);
+	path_put(&backing_path);
+	if (ret < 0)
+		return ret;
 
 	if (fa->flags & FUSE_BPF_OUT_ARGVAR)
 		fa->out_args[0].size = ret;
@@ -659,10 +671,15 @@ int fuse_listxattr_initialize(struct fuse_bpf_args *fa,
 int fuse_listxattr_backing(struct fuse_bpf_args *fa, struct dentry *dentry,
 			   char *list, size_t size)
 {
-	ssize_t ret =
-		vfs_listxattr(get_fuse_dentry(dentry)->backing_path.dentry,
-			      list, size);
+	struct path backing_path;
+	ssize_t ret;
 
+	get_fuse_backing_path(dentry, &backing_path);
+	if (!backing_path.dentry)
+		return -ENOENT;
+
+	ret = vfs_listxattr(backing_path.dentry, list, size);
+	path_put(&backing_path);
 	if (ret < 0)
 		return ret;
 
@@ -724,8 +741,20 @@ int fuse_setxattr_backing(struct fuse_bpf_args *fa, struct dentry *dentry,
 			  const char *name, const void *value, size_t size,
 			  int flags)
 {
-	return vfs_setxattr(get_fuse_dentry(dentry)->backing_path.dentry, name,
-			    value, size, flags);
+	struct path backing_path;
+	int ret;
+
+	get_fuse_backing_path(dentry, &backing_path);
+	if (!backing_path.dentry)
+		return -ENOENT;
+
+	ret = mnt_want_write(backing_path.mnt);
+	if (!ret) {
+		ret = vfs_setxattr(backing_path.dentry, name, value, size, flags);
+		mnt_drop_write(backing_path.mnt);
+	}
+	path_put(&backing_path);
+	return ret;
 }
 
 void *fuse_setxattr_finalize(struct fuse_bpf_args *fa, struct dentry *dentry,
@@ -755,11 +784,21 @@ int fuse_removexattr_initialize(struct fuse_bpf_args *fa,
 int fuse_removexattr_backing(struct fuse_bpf_args *fa,
 			     struct dentry *dentry, const char *name)
 {
-	struct path *backing_path =
-		&get_fuse_dentry(dentry)->backing_path;
+	struct path backing_path;
+	int ret;
+
+	get_fuse_backing_path(dentry, &backing_path);
+	if (!backing_path.dentry)
+		return -ENOENT;
 
 	/* TODO account for changes of the name by prefilter */
-	return vfs_removexattr(backing_path->dentry, name);
+	ret = mnt_want_write(backing_path.mnt);
+	if (!ret) {
+		ret = vfs_removexattr(backing_path.dentry, name);
+		mnt_drop_write(backing_path.mnt);
+	}
+	path_put(&backing_path);
+	return ret;
 }
 
 void *fuse_removexattr_finalize(struct fuse_bpf_args *fa,
@@ -850,6 +889,9 @@ int fuse_file_read_iter_backing(struct fuse_bpf_args *fa,
 
 	if (!iov_iter_count(to))
 		return 0;
+
+	if (!ff || !ff->backing_file)
+		return -EBADF;
 
 	if ((iocb->ki_flags & IOCB_DIRECT) &&
 	    (!ff->backing_file->f_mapping->a_ops ||
@@ -2146,6 +2188,9 @@ int fuse_get_link_initialize(struct fuse_bpf_args *fa, struct fuse_dummy_io *unu
 	 * We ought to only make that buffer if it's been requested, so leaving
 	 * this unimplemented for the moment
 	 */
+	if (!dentry)
+		return -ECHILD;
+
 	*fa = (struct fuse_bpf_args) {
 		.opcode = FUSE_READLINK,
 		.nodeid = get_node_id(inode),
@@ -2170,6 +2215,9 @@ int fuse_get_link_backing(struct fuse_bpf_args *fa,
 		struct delayed_call *callback, const char **out)
 {
 	struct path backing_path;
+	DEFINE_DELAYED_CALL(inner_cb);
+	const char *link;
+	char *copy;
 
 	if (!dentry) {
 		*out = ERR_PTR(-ECHILD);
@@ -2182,13 +2230,23 @@ int fuse_get_link_backing(struct fuse_bpf_args *fa,
 		return PTR_ERR(*out);
 	}
 
-	/*
-	 * TODO: If we want to do our own thing, copy the data and then call the
-	 * callback
-	 */
-	*out = vfs_get_link(backing_path.dentry, callback);
+	link = vfs_get_link(backing_path.dentry, &inner_cb);
+	if (IS_ERR(link)) {
+		path_put(&backing_path);
+		*out = link;
+		return PTR_ERR(link);
+	}
 
+	copy = kstrdup(link, GFP_KERNEL);
+	do_delayed_call(&inner_cb);
 	path_put(&backing_path);
+	if (!copy) {
+		*out = ERR_PTR(-ENOMEM);
+		return -ENOMEM;
+	}
+
+	set_delayed_call(callback, kfree_link, copy);
+	*out = copy;
 	return 0;
 }
 
@@ -2323,7 +2381,8 @@ static int filldir(struct dir_context *ctx, const char *name, int namelen,
 	struct extfuse_ctx *ec = container_of(ctx, struct extfuse_ctx, ctx);
 	struct fuse_dirent *fd = (struct fuse_dirent *) (ec->addr + ec->offset);
 
-	if (ec->offset + sizeof(struct fuse_dirent) + namelen > PAGE_SIZE)
+	if (namelen < 0 ||
+	    ec->offset + FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET + namelen) > PAGE_SIZE)
 		return -ENOMEM;
 
 	*fd = (struct fuse_dirent) {
@@ -2380,6 +2439,9 @@ int fuse_readdir_backing(struct fuse_bpf_args *fa,
 		.ctx.pos = ctx->pos,
 		.addr = fa->out_args[1].value,
 	};
+
+	if (!backing_dir)
+		return -EBADF;
 
 	if (!ec.addr)
 		return -ENOMEM;
