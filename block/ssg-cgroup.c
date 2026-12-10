@@ -150,8 +150,8 @@ void ssg_blkcg_depth_updated(struct blk_mq_hw_ctx *hctx)
 		if (IS_ERR_OR_NULL(ssg_blkcg))
 			continue;
 
-		atomic_set(&ssg_blkg->current_rqs, 0);
-		ssg_blkcg_set_shallow_depth(ssg_blkcg, ssg_blkg, hctx->sched_tags);
+		if (hctx->sched_tags)
+			ssg_blkcg_set_shallow_depth(ssg_blkcg, ssg_blkg, hctx->sched_tags);
 	}
 	rcu_read_unlock();
 }
@@ -207,6 +207,11 @@ static int ssg_blkcg_set_max_available_ratio(struct cgroup_subsys_state *css,
 	hlist_for_each_entry(blkg, &blkcg->blkg_list, blkcg_node) {
 		ssg_blkg = BLKG_TO_SSG_BLKG(blkg);
 		if (IS_ERR_OR_NULL(ssg_blkg))
+			continue;
+
+		if (!blkg->q || !blkg->q->queue_hw_ctx ||
+		    !blkg->q->queue_hw_ctx[0] ||
+		    !blkg->q->queue_hw_ctx[0]->sched_tags)
 			continue;
 
 		ssg_blkcg_set_shallow_depth(ssg_blkcg, ssg_blkg,

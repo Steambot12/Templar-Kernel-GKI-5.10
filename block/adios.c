@@ -1032,7 +1032,7 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 	u8  dest_idx;
 	u64 added_lat = 0;
 	u32 optype_count[ADIOS_OPTYPES] = {0};
-	u32 count = 0;
+	u32 moved = 0, new_in_flight = 0;
 	u8 optype;
 	bool page = !ad->bq_page, dl_idx, bias_idx, update_bias;
 	u32 dl_queued;
@@ -1073,7 +1073,7 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		rcu_read_unlock();
 
 		// Check batch limits
-		if (count && (!has_base ||
+		if (moved && (!has_base ||
 				ad->batch_count[page][optype] >= ad->batch_limit[optype] ||
 				(tpl + added_lat + rd->pred_lat) > ad->global_latency_window)) {
 			stop = true;
@@ -1099,29 +1099,32 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		ad->bq_state[page] |= 1U << dest_idx;
 		ad->batch_count[page][optype]++;
 		optype_count[optype]++;
+		moved++;
 		if (!rd->in_flight) {
 			rd->in_flight = true;
 			added_lat += rd->pred_lat;
-			count++;
+			new_in_flight++;
 		}
 	}} while (!stop);
 
-	if (count) {
-		union adios_in_flight_rqs ifr = {
-			.count          = count,
-			.total_pred_lat = min_t(u64, added_lat, (1ULL << 48) - 1),
-		};
-		atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
+	if (moved) {
+		if (new_in_flight) {
+			union adios_in_flight_rqs ifr = {
+				.count          = new_in_flight,
+				.total_pred_lat = min_t(u64, added_lat, (1ULL << 48) - 1),
+			};
+			atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
+		}
 
 		set_adios_state(ad, ADIOS_STATE_BQ, page, true);
 
 		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
 			if (ad->batch_actual_max_size[optype] < optype_count[optype])
 				ad->batch_actual_max_size[optype] = optype_count[optype];
-		if (ad->batch_actual_max_total < count)
-			ad->batch_actual_max_total = count;
+		if (ad->batch_actual_max_total < moved)
+			ad->batch_actual_max_total = moved;
 	}
-	return count;
+	return moved;
 }
 
 // Flip to next batch queue page

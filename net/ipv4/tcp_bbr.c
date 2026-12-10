@@ -2260,6 +2260,8 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 		struct tcp_bbr_info *bbr_info = &info->bbr;
 		u64 bw, bw_hi, bw_lo;
 
+		u32 max_bw, cur_bw;
+
 		rcu_read_lock();
 		bbr = smp_load_acquire(&tcp_sk(sk)->bbr_v3_state);
 		if (!bbr) {
@@ -2267,8 +2269,10 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 			return 0;  /* state not allocated yet (pre-init) */
 		}
 
-		bw = bbr_bw_bytes_per_sec(sk, bbr_bw(sk));
-		bw_hi = bbr_bw_bytes_per_sec(sk, bbr_max_bw(sk));
+		max_bw = max(bbr->bw_hi[0], bbr->bw_hi[1]);
+		cur_bw = min(max_bw, bbr->bw_lo);
+		bw = bbr_bw_bytes_per_sec(sk, cur_bw);
+		bw_hi = bbr_bw_bytes_per_sec(sk, max_bw);
 		bw_lo = bbr->bw_lo == ~0U ?
 			~0ULL : bbr_bw_bytes_per_sec(sk, bbr->bw_lo);
 
