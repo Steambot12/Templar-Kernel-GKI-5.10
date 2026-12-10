@@ -122,8 +122,8 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (UI thread, RenderThread, hwuiTask); also passed to the
  * android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 1000000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 250000UL;
 
@@ -7598,8 +7598,8 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	bool prefer_small = sched_prefer_small_cpu(p, target);
 	bool prefer_big = !prefer_small && uclamp_boosted(p);
 	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
-	unsigned long big_cap_thresh =
-		(cpu_rq(target)->rd->max_cpu_capacity * 3) / 5;
+	unsigned long max_cap = cpu_rq(target)->rd->max_cpu_capacity;
+	unsigned long big_cap_thresh = (max_cap * 3) / 5;
 	unsigned int fit_exit_lat = UINT_MAX;
 	int cpu, best_cpu = -1, fit_cpu = -1;
 	struct cpumask *cpus;
@@ -7636,19 +7636,26 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 				bool cur_shallow_big =
 					cpu_cap > big_cap_thresh &&
 					exit_lat <= 100;
-
 				/*
-				 * Under overutilized EAS, prefer shallow-idle
-				 * (<=100us) Big/Prime cores over deep-sleeping
-				 * Prime or LITTLE, breaking ties by highest
-				 * capacity and lowest exit latency.
+				 * Prefer fitting Big cores over Prime when
+				 * both are shallow-idle so Prime stays
+				 * reserved for genuinely Prime-sized threads
+				 * instead of burning extra Wattage on medium
+				 * boosted helpers.
 				 */
+				bool fit_mid_big = fit_shallow_big &&
+						   fit_cap < max_cap;
+				bool cur_mid_big = cur_shallow_big &&
+						   cpu_cap < max_cap;
+
 				if (fit_cpu < 0 ||
-				    (cur_shallow_big && !fit_shallow_big) ||
-				    ((cur_shallow_big == fit_shallow_big) &&
-				     (cpu_cap > fit_cap ||
-				      (cpu_cap == fit_cap &&
-				       exit_lat < fit_exit_lat)))) {
+				    (cur_mid_big && !fit_mid_big) ||
+				    (cur_mid_big == fit_mid_big &&
+				     ((cur_shallow_big && !fit_shallow_big) ||
+				      ((cur_shallow_big == fit_shallow_big) &&
+				       (cpu_cap < fit_cap ||
+					(cpu_cap == fit_cap &&
+					 exit_lat < fit_exit_lat)))))) {
 					fit_cap = cpu_cap;
 					fit_exit_lat = exit_lat;
 					fit_cpu = cpu;
@@ -7711,8 +7718,8 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 		     uclamp_boosted(p) &&
 		     capacity_orig_of(target) <=
 			(cpu_rq(target)->rd->max_cpu_capacity * 3) / 5 &&
-		     max_t(unsigned long, task_util, util_min) >=
-			(capacity_orig_of(target) >> 2))) {
+		     (task_util >= (capacity_orig_of(target) >> 1) ||
+		      util_min >= capacity_orig_of(target)))) {
 			sd = rcu_dereference(per_cpu(sd_asym_cpucapacity, target));
 			if (sd) {
 				i = select_idle_capacity(p, sd, target);
@@ -8108,7 +8115,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
-	unsigned long max_spare_cap_ls = 0, target_cap, min_pd_cap = 0;
+	unsigned long max_spare_cap_ls = 0, max_spare_cap_ls_cap = 0;
+	unsigned long target_cap, min_pd_cap = 0;
 	unsigned long cpu_cap, util, base_energy = 0;
 	bool boosted, active_boosted_ls = false, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
@@ -8202,8 +8210,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	latency_sensitive = uclamp_latency_sensitive(p);
 	boosted = uclamp_boosted(p);
 	active_boosted_ls = latency_sensitive && boosted &&
-			    max_t(unsigned long, task_util_est(p), p_util_min) >=
-			    (min_pd_cap >> 2);
+			    (task_util_est(p) >= (min_pd_cap >> 1) ||
+			     p_util_min >= min_pd_cap);
 	target_cap = boosted ? 0 : ULONG_MAX;
 
 	for (; pd; pd = pd->next) {
@@ -8308,10 +8316,28 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				if (exit_lat > min_exit_lat)
 					continue;
 				if (exit_lat == min_exit_lat) {
-					if (boosted && cpu_cap < target_cap)
+					/*
+					 * Avoid shoving every boosted top-app
+					 * helper onto Prime first: pick the
+					 * smallest fitting tier (or Big before
+					 * Prime for active_boosted_ls) so
+					 * Prime stays cool for truly heavy
+					 * threads.
+					 */
+					if (active_boosted_ls) {
+						bool cur_big = cpu_cap > min_pd_cap &&
+							       cpu_cap < rd->max_cpu_capacity;
+						bool best_big = target_cap > min_pd_cap &&
+								target_cap < rd->max_cpu_capacity;
+
+						if (best_big && !cur_big)
+							continue;
+						if (cur_big == best_big &&
+						    cpu_cap > target_cap)
+							continue;
+					} else if (cpu_cap > target_cap) {
 						continue;
-					if (!boosted && cpu_cap > target_cap)
-						continue;
+					}
 					if (cpu_cap == target_cap && cpu != prev_cpu &&
 					    best_idle_cpu == prev_cpu)
 						continue;
@@ -8321,10 +8347,41 @@ select_ls_idle:
 				min_exit_lat = exit_lat;
 				target_cap = cpu_cap;
 				best_idle_cpu = cpu;
-			} else if (max_spare_cap_cpu_ls < 0 ||
-				   spare_cap > max_spare_cap_ls) {
-				max_spare_cap_ls = spare_cap;
-				max_spare_cap_cpu_ls = cpu;
+			} else {
+				unsigned long cur_cap = capacity_orig_of(cpu);
+				bool take_ls = false;
+
+				/*
+				 * When all fitting CPUs are busy, avoid
+				 * dumping every latency-sensitive thread onto
+				 * Prime merely because Prime has the largest
+				 * raw spare capacity: prefer Big over Prime
+				 * for active boosted tasks, and smaller
+				 * fitting tiers for light tasks.
+				 */
+				if (max_spare_cap_cpu_ls < 0) {
+					take_ls = true;
+				} else if (active_boosted_ls) {
+					int cur_rank = (cur_cap == min_pd_cap) ? 0 :
+						(cur_cap < rd->max_cpu_capacity ? 2 : 1);
+					int best_rank = (max_spare_cap_ls_cap == min_pd_cap) ? 0 :
+						(max_spare_cap_ls_cap < rd->max_cpu_capacity ? 2 : 1);
+
+					if (cur_rank > best_rank ||
+					    (cur_rank == best_rank &&
+					     spare_cap > max_spare_cap_ls))
+						take_ls = true;
+				} else if (cur_cap < max_spare_cap_ls_cap ||
+					   (cur_cap == max_spare_cap_ls_cap &&
+					    spare_cap > max_spare_cap_ls)) {
+					take_ls = true;
+				}
+
+				if (take_ls) {
+					max_spare_cap_ls = spare_cap;
+					max_spare_cap_ls_cap = cur_cap;
+					max_spare_cap_cpu_ls = cpu;
+				}
 			}
 		}
 
