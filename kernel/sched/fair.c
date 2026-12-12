@@ -633,17 +633,16 @@ static inline u32 calc_burst_penalty(u64 burst_time)
 
 static inline bool task_is_bore_eligible(struct task_struct *p)
 {
-	if (!p || p->sched_class != &fair_sched_class || p->exit_state ||
-	    (p->flags & PF_KTHREAD) || task_has_idle_policy(p))
+	if (!p || p->sched_class != &fair_sched_class || p->exit_state)
 		return false;
 
 	/*
-	 * Protect latency-sensitive, boosted, top-app, and negative-nice tasks
-	 * from BORE burst demotion; check cheap task/cgroup properties first
-	 * so top-app and negative-nice tasks skip uclamp_eff_value() work.
+	 * Protect latency-sensitive, boosted, and high-priority tasks (e.g. Android top-app
+	 * foreground rendering threads, RenderThread, and SurfaceFlinger) from BORE burst demotion.
+	 * Demoting continuous render threads collapses their CFS weight,
+	 * causing background preemption spikes, missed VSYNCs, and frame stutters.
 	 */
-	if (task_nice(p) < 0 || sched_task_is_fg_protected(p) ||
-	    uclamp_boosted(p))
+	if (uclamp_latency_sensitive(p) || uclamp_boosted(p) || task_nice(p) < 0)
 		return false;
 
 	return true;
@@ -670,10 +669,9 @@ static void reweight_task_by_prio(struct task_struct *p, int prio)
 	 * reweight_entity() would strip unattached load from the parent's
 	 * cfs_rq and leave this se at load_avg 0.
 	 */
-	if (unlikely(READ_ONCE(p->state) & TASK_NEW)) {
+	if (unlikely(READ_ONCE(p->state) & TASK_NEW))
 		p->se.load = lw;
-		p->se.avg.load_avg = scale_load_down(lw.weight);
-	} else {
+	else {
 		/*
 		 * reweight_task() -> reweight_entity() runs update_curr() on
 		 * the current entity; keep that path from recursing back
@@ -719,15 +717,12 @@ static void update_curr_bore(struct task_struct *p, u64 delta_exec)
 
 	if (!task_is_bore_eligible(p)) {
 		if (se->burst_score || se->burst_penalty || se->curr_burst_penalty) {
-			bool had_score = se->burst_score != 0;
-
 			se->burst_score = 0;
 			se->burst_penalty = 0;
 			se->curr_burst_penalty = 0;
 			se->prev_burst_penalty = 0;
 			se->burst_time = 0;
-			if (had_score)
-				reweight_task_by_prio(p, effective_prio_bore(p));
+			reweight_task_by_prio(p, effective_prio_bore(p));
 		}
 		return;
 	}
@@ -770,13 +765,31 @@ static void restart_burst_bore(struct task_struct *p)
 }
 
 /*
- * On yield, restart_burst_bore() -> apply_burst_penalty() -> reweight_task()
- * already calls reweight_eevdf() to rescale the virtual slice cleanly into the
- * new weight domain without desyncing RUN_TO_PARITY or SCHED_IDLE weights.
+ * BORE 6.8.0: on yield the burst may demote (restart_burst raises the
+ * effective prio). Rescale the remaining virtual slice from the old weight
+ * domain to the new one so the yielder's deadline does not jump with the
+ * weight.
  */
 static void restart_burst_rescale_deadline_bore(struct task_struct *p)
 {
+	struct sched_entity *se = &p->se;
+	s64 vscaled, vremain = se->deadline - se->vruntime;
+	u8 old_prio = effective_prio_bore(p);
+
 	restart_burst_bore(p);
+
+	if (old_prio > effective_prio_bore(p)) {
+		u64 mag = vremain < 0 ? (u64)(-vremain) : (u64)vremain;
+
+		vscaled = mul_u64_u32_shr(mag,
+					  sched_prio_to_weight[old_prio], 10);
+		vscaled = mul_u64_u32_shr(vscaled,
+					  sched_prio_to_wmult[
+						effective_prio_bore(p)], 22);
+		if (unlikely(vremain < 0))
+			vscaled = -vscaled;
+		se->deadline = se->vruntime + vscaled;
+	}
 }
 
 /*
@@ -913,12 +926,10 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 		    u64 clone_flags, u64 now)
 {
 	struct sched_entity *se = &p->se;
-	unsigned long orig_weight = se->load.weight;
 
 	/*
 	 * fork memcpy'd the task_struct: reset the KABI-slot BORE state
-	 * for the fresh task and restore base static-prio load weight so
-	 * a child never inherits a burst-demoted se->load from its parent.
+	 * for the fresh task.
 	 */
 	se->burst_time = 0;
 	se->prev_burst_penalty = 0;
@@ -928,15 +939,14 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 	p->credit_sleep = 0;
 	p->futex_waiting = false;
 	p->stop_bore_update = false;
-	reweight_task_by_prio(p, p->static_prio - MAX_RT_PRIO);
 
 	if (!static_branch_likely(&sched_bore_key))
-		goto update_deadline;
+		return;
 
 	rcu_read_lock();
 	if (!task_is_bore_eligible(p)) {
 		rcu_read_unlock();
-		goto update_deadline;
+		return;
 	}
 	if (clone_flags & CLONE_THREAD) {
 		struct task_struct *leader = p->group_leader;
@@ -956,17 +966,8 @@ void task_fork_bore(struct task_struct *p, struct task_struct *parent,
 		se->prev_burst_penalty = inherited;
 	}
 	apply_burst_penalty(se, p);
+	se->deadline = se->vruntime + calc_delta_fair(se->slice, se);
 	rcu_read_unlock();
-
-update_deadline:
-	/* Only recompute deadline if weight changed, preserving child_runs_first */
-	if (se->load.weight != orig_weight) {
-		u64 vslice = calc_delta_fair(se->slice, se);
-
-		if (sched_feat(PLACE_DEADLINE_INITIAL))
-			vslice >>= 1;
-		se->deadline = se->vruntime + vslice;
-	}
 }
 
 void reset_task_bore(struct task_struct *p)
@@ -1270,8 +1271,7 @@ static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
 	if (!entity_eligible(cfs_rq, pse))
 		return false;
 
-	if (entity_before(pse, se) ||
-	    (s64)(se->deadline - pse->deadline) > 0)
+	if (entity_before(pse, se))
 		return true;
 
 	if (!entity_eligible(cfs_rq, se))
@@ -1382,8 +1382,7 @@ static void __enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 		s64 offset = se->deadline - se->vruntime;
 
 		se->vruntime = cfs_rq->min_vruntime;
-		se->deadline = se->vruntime +
-			(offset > 0 ? offset : (s64)calc_delta_fair(se->slice, se));
+		se->deadline = se->vruntime + (offset > 0 ? offset : 0);
 	}
 
 	avg_vruntime_add(cfs_rq, se);
@@ -1408,7 +1407,6 @@ static void __enqueue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	}
 
 	rb_link_node(&se->run_node, parent, link);
-	min_deadline_cb.propagate(parent, NULL);
 	rb_insert_augmented_cached(&se->run_node,
 				   &cfs_rq->tasks_timeline, leftmost,
 				   &min_deadline_cb);
@@ -4961,6 +4959,13 @@ static inline void util_est_update(struct cfs_rq *cfs_rq,
 	}
 
 	/*
+	 * To avoid overestimation of actual task utilization, skip updates if
+	 * we cannot grant there is idle time in this CPU.
+	 */
+	if (task_util(p) > capacity_orig_of(cpu_of(rq_of(cfs_rq))))
+		return;
+
+	/*
 	 * To avoid underestimate of task utilization, skip updates of EWMA if
 	 * we cannot grant that thread got all CPU time it wanted.
 	 */
@@ -5039,11 +5044,10 @@ static inline int util_fits_cpu(unsigned long util,
 	if (capacity_orig) {
 		capacity_orig_thermal = capacity_orig;
 	} else {
-		unsigned long th_pressure = thermal_load_avg(cpu_rq(cpu));
+		unsigned long th_pressure = arch_scale_thermal_pressure(cpu);
 
 		capacity_orig = capacity_orig_of(cpu);
-		capacity_orig_thermal = (capacity_orig > th_pressure) ?
-					(capacity_orig - th_pressure) : 1;
+		capacity_orig_thermal = (capacity_orig > th_pressure) ? (capacity_orig - th_pressure) : 1;
 	}
 
 	/*
@@ -5118,19 +5122,9 @@ static inline int util_fits_cpu(unsigned long util,
 	 * just need to consider an extra check for case (c) after ensuring we
 	 * handle the case uclamp_min > uclamp_max.
 	 */
-	/*
-	 * Upstream 48d5e9daa8b7 / aa69c36f31aa (Qais Yousef):
-	 * Return 3-state fitness: 1 = fits, 0 = capacity mismatch,
-	 * -1 = thermal-pressure-only mismatch on uclamp_min.
-	 */
 	uclamp_min = min(uclamp_min, uclamp_max);
-	if (fits && (util < uclamp_min) && (capacity_orig != SCHED_CAPACITY_SCALE)) {
-		if (uclamp_min <= capacity_orig_thermal)
-			return 1;
-		if (uclamp_min <= capacity_orig)
-			return -1;
-		return 0;
-	}
+	if (util < uclamp_min && capacity_orig != SCHED_CAPACITY_SCALE)
+		fits = fits && (uclamp_min <= capacity_orig_thermal);
 
 	return fits;
 }
@@ -5141,7 +5135,7 @@ static inline int task_fits_cpu(struct task_struct *p, int cpu)
 	unsigned long uclamp_max = uclamp_eff_value(p, UCLAMP_MAX);
 	unsigned long util = task_util_est(p);
 
-	return util_fits_cpu(util, uclamp_min, uclamp_max, cpu) > 0;
+	return util_fits_cpu(util, uclamp_min, uclamp_max, cpu);
 }
 
 static inline void update_misfit_status(struct task_struct *p, struct rq *rq)
@@ -5279,13 +5273,6 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 	s64 lag = 0;
 
 	se->slice = sysctl_sched_min_granularity;
-	if (!initial && entity_is_task(se)) {
-		struct task_struct *tp = task_of(se);
-
-		if (uclamp_boosted(tp) || sched_task_is_fg_protected(tp) ||
-		    task_nice(tp) <= -10)
-			se->slice = max_t(u64, sysctl_sched_min_granularity >> 1, 1);
-	}
 	vslice = calc_delta_fair(se->slice, se);
 
 	/*
@@ -5728,8 +5715,22 @@ static struct sched_entity *__pick_eevdf(struct cfs_rq *cfs_rq)
 	 * let it keep running — it hasn't exhausted its slice.
 	 */
 	if (sched_feat(RUN_TO_PARITY) && curr &&
-	    curr->vlag == curr->deadline)
-		return curr;
+	    curr->vlag == curr->deadline) {
+#ifdef CONFIG_SCHED_BORE
+		/*
+		 * BORE 7.0.0 (protect_slice_lv): a futex waiter does not
+		 * keep its slice on parity — its deadline already bounds
+		 * the whole waiter chain, auto-continuing it would hold
+		 * the CPU against lighter wakeups.
+		 */
+		if (static_branch_likely(&sched_bore_key) &&
+		    static_branch_likely(&sched_burst_protect_slice_cond_key) &&
+		    entity_is_task(curr) && task_of(curr)->futex_waiting)
+			; /* fall through to the tree walk */
+		else
+#endif /* CONFIG_SCHED_BORE */
+			return curr;
+	}
 
 	while (node) {
 		struct sched_entity *se = __node_2_se(node);
@@ -5842,25 +5843,17 @@ pick_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 	struct sched_entity *se = NULL;
 
 	trace_android_rvh_pick_next_entity(cfs_rq, curr, &se);
-	if (se) {
-		clear_buddies(cfs_rq, se);
+	if (se)
 		return se;
-	}
 
 	/*
 	 * Allow NEXT_BUDDY hint if the entity is eligible.
 	 */
 	if (sched_feat(NEXT_BUDDY) &&
-	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next)) {
-		se = cfs_rq->next;
-		clear_buddies(cfs_rq, se);
-		return se;
-	}
+	    cfs_rq->next && entity_eligible(cfs_rq, cfs_rq->next))
+		return cfs_rq->next;
 
-	se = pick_eevdf(cfs_rq);
-	if (se)
-		clear_buddies(cfs_rq, se);
-	return se;
+	return pick_eevdf(cfs_rq);
 }
 
 static bool check_cfs_rq_runtime(struct cfs_rq *cfs_rq);
@@ -6830,12 +6823,6 @@ static inline bool cpu_overutilized(int cpu)
 	return !util_fits_cpu(cpu_util(cpu), rq_util_min, rq_util_max, cpu);
 }
 
-static inline void set_rd_overload(struct root_domain *rd, int status)
-{
-	if (READ_ONCE(rd->overload) != status)
-		WRITE_ONCE(rd->overload, status);
-}
-
 static inline void set_rd_overutilized_status(struct root_domain *rd,
 					      unsigned int status)
 {
@@ -7007,9 +6994,8 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		cfs_rq = cfs_rq_of(se);
 		if (cfs_rq->curr == se)
 			update_curr(cfs_rq);
-		/* 7.0.0: stamp sleep time only when wakeup credit is enabled. */
-		if (static_branch_unlikely(&sched_credit_key))
-			bore_note_sleep(p, sched_clock());
+		/* 7.0.0: stamp the sleep time for the wakeup credit. */
+		bore_note_sleep(p, sched_clock());
 		restart_burst_bore(p);
 	}
 #endif /* CONFIG_SCHED_BORE */
@@ -7615,29 +7601,11 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
  */
 static inline bool sched_prefer_small_cpu(struct task_struct *p, int cpu)
 {
-	unsigned long max_cap, util_min;
-
 	if (!sched_energy_enabled())
 		return true;
 
-	if (!READ_ONCE(cpu_rq(cpu)->rd->overutilized))
-		return false;
-
-	max_cap = cpu_rq(cpu)->rd->max_cpu_capacity;
-	util_min = uclamp_eff_value(p, UCLAMP_MIN);
-
-	/*
-	 * Do not trap latency-sensitive or UI/game-boosted tasks (>=12.5%
-	 * uclamp.min) onto LITTLE cores during transient overutilized windows;
-	 * HyperOS/Android scroll hints typically request 12-20% uclamp.min.
-	 */
-	if (uclamp_latency_sensitive(p) || util_min >= (max_cap >> 3))
-		return false;
-
-	if (sched_task_is_top_app(p))
-		return task_util_est(p) < (max_cap / 5);
-
-	return task_util_est(p) < (max_cap >> 2);
+	return !uclamp_boosted(p) && !uclamp_latency_sensitive(p) &&
+	       READ_ONCE(cpu_rq(cpu)->rd->overutilized);
 }
 
 /*
@@ -7652,10 +7620,8 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	bool prefer_small = sched_prefer_small_cpu(p, target);
 	unsigned long max_cap = cpu_rq(target)->rd->max_cpu_capacity;
 	unsigned long big_cap_thresh = (max_cap * 3) / 5;
-	unsigned long prime_util_thresh = (max_cap * 9) / 20;
-	bool prefer_big, prefer_prime, fg_task;
+	bool prefer_big;
 	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
-	unsigned long fit_orig_cap = 0;
 	unsigned int fit_exit_lat = UINT_MAX;
 	int cpu, best_cpu = -1, fit_cpu = -1;
 	struct cpumask *cpus;
@@ -7666,45 +7632,21 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	task_util = task_util_est(p);
 	util_min = uclamp_eff_value(p, UCLAMP_MIN);
 	util_max = uclamp_eff_value(p, UCLAMP_MAX);
-	fg_task = uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
-		  sched_task_is_top_app(p);
-	prefer_prime = !prefer_small && fg_task &&
-		       (task_util >= prime_util_thresh ||
-			util_min >= big_cap_thresh);
-	prefer_big = !prefer_small && fg_task &&
-		     (task_util >= (big_cap_thresh / 3) ||
-		      util_min >= (big_cap_thresh >> 1));
+	prefer_big = !prefer_small && uclamp_boosted(p) &&
+		     (task_util >= (big_cap_thresh >> 1) ||
+		      util_min >= big_cap_thresh);
 
 	for_each_cpu_wrap(cpu, cpus, target) {
 		unsigned long cpu_cap = capacity_of(cpu);
-		unsigned long orig_cap = capacity_orig_of(cpu);
 
 		if (!available_idle_cpu(cpu) && !sched_idle_cpu(cpu))
 			continue;
-		if (util_fits_cpu(task_util, util_min, util_max, cpu) > 0) {
+		if (util_fits_cpu(task_util, util_min, util_max, cpu)) {
 			if (!prefer_small && !prefer_big)
 				return cpu;
 			if (prefer_small) {
-				struct cpuidle_state *idle =
-					idle_get_state(cpu_rq(cpu));
-				unsigned int exit_lat =
-					idle ? idle->exit_latency : 0;
-
-				/*
-				 * Rank by smallest orig_cap first (avoid routing
-				 * background tasks onto thermally-throttled Big/Prime),
-				 * then shallowest idle state, then highest cpu_cap
-				 * (avoid IRQ-pressured CPU0).
-				 */
-				if (fit_cpu < 0 ||
-				    orig_cap < fit_orig_cap ||
-				    (orig_cap == fit_orig_cap &&
-				     (exit_lat < fit_exit_lat ||
-				      (exit_lat == fit_exit_lat &&
-				       cpu_cap > fit_cap)))) {
+				if (cpu_cap < fit_cap) {
 					fit_cap = cpu_cap;
-					fit_orig_cap = orig_cap;
-					fit_exit_lat = exit_lat;
 					fit_cpu = cpu;
 				}
 			} else {
@@ -7713,29 +7655,30 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 				unsigned int exit_lat =
 					idle ? idle->exit_latency : 0;
 				/*
-				 * Explicit tier ranking for active foreground/boosted wakeups:
-				 *   Heavy tasks (prefer_prime): Prime > Big > LITTLE
-				 *   Medium tasks (prefer_big):  Big > Prime > LITTLE
-				 * Uses orig_cap for tier classification so
-				 * IRQ/RT/thermal pressure never misclassifies
-				 * Big as LITTLE or Prime as Big.
+				 * Explicit tier ranking for boosted wakeups:
+				 *   4: shallow-idle Big (>60% && <max)
+				 *   3: shallow-idle Prime / 2-cluster Big (>60%)
+				 *   2: deeper-idle Big (>60% && <max)
+				 *   1: deeper-idle Prime / 2-cluster Big (>60%)
+				 *   0: LITTLE (<=60%)
+				 * Works uniformly on 2-cluster and 3-cluster
+				 * SoCs and never traps boosted tasks on LITTLE
+				 * when Big/Prime cores are in C1/C2 (>100us).
 				 */
 				int cur_tier = 0, fit_tier = -1;
 
-				if (orig_cap > big_cap_thresh) {
-					bool is_pref = prefer_prime ?
-						(orig_cap >= max_cap) : (orig_cap < max_cap);
+				if (cpu_cap > big_cap_thresh) {
+					bool is_mid = cpu_cap < max_cap;
 					bool is_shallow = exit_lat <= 100;
 
-					cur_tier = (is_shallow ? 3 : 1) + (is_pref ? 1 : 0);
+					cur_tier = (is_shallow ? 3 : 1) + (is_mid ? 1 : 0);
 				}
 				if (fit_cpu >= 0) {
-					if (fit_orig_cap > big_cap_thresh) {
-						bool is_pref = prefer_prime ?
-							(fit_orig_cap >= max_cap) : (fit_orig_cap < max_cap);
+					if (fit_cap > big_cap_thresh) {
+						bool is_mid = fit_cap < max_cap;
 						bool is_shallow = fit_exit_lat <= 100;
 
-						fit_tier = (is_shallow ? 3 : 1) + (is_pref ? 1 : 0);
+						fit_tier = (is_shallow ? 3 : 1) + (is_mid ? 1 : 0);
 					} else {
 						fit_tier = 0;
 					}
@@ -7746,12 +7689,9 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 				    (cur_tier == fit_tier &&
 				     (exit_lat < fit_exit_lat ||
 				      (exit_lat == fit_exit_lat &&
-				       (cur_tier > 0 ?
-					((prefer_prime ? (orig_cap > fit_orig_cap) : (orig_cap < fit_orig_cap)) ||
-					 (orig_cap == fit_orig_cap && cpu_cap > fit_cap)) :
-					(cpu_cap > fit_cap)))))) {
+				       (cur_tier > 0 ? (cpu_cap < fit_cap) :
+						       (cpu_cap > fit_cap)))))) {
 					fit_cap = cpu_cap;
-					fit_orig_cap = orig_cap;
 					fit_exit_lat = exit_lat;
 					fit_cpu = cpu;
 				}
@@ -7774,7 +7714,7 @@ static inline bool asym_fits_cpu(unsigned long util,
 				 int cpu)
 {
 	if (static_branch_unlikely(&sched_asym_cpucapacity))
-		return util_fits_cpu(util, util_min, util_max, cpu) > 0;
+		return util_fits_cpu(util, util_min, util_max, cpu);
 
 	return true;
 }
@@ -7810,15 +7750,11 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 		if (sched_prefer_small_cpu(p, target) ||
 		    (sched_energy_enabled() &&
 		     READ_ONCE(cpu_rq(target)->rd->overutilized) &&
-		     (uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
-		      sched_task_is_top_app(p)) &&
-		     ((capacity_orig_of(target) <=
+		     uclamp_boosted(p) &&
+		     capacity_orig_of(target) <=
 			(cpu_rq(target)->rd->max_cpu_capacity * 3) / 5 &&
-		       (task_util >= ((cpu_rq(target)->rd->max_cpu_capacity * 3) / 5) / 3 ||
-			util_min >= ((cpu_rq(target)->rd->max_cpu_capacity * 3) / 5) >> 1)) ||
-		      (capacity_orig_of(target) < cpu_rq(target)->rd->max_cpu_capacity &&
-		       (task_util >= (cpu_rq(target)->rd->max_cpu_capacity * 9) / 20 ||
-			util_min >= (cpu_rq(target)->rd->max_cpu_capacity * 3) / 5))))) {
+		     (task_util >= (capacity_orig_of(target) >> 1) ||
+		      util_min >= capacity_orig_of(target)))) {
 			sd = rcu_dereference(per_cpu(sd_asym_cpucapacity, target));
 			if (sd) {
 				i = select_idle_capacity(p, sd, target);
@@ -8194,13 +8130,11 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	struct root_domain *rd = cpu_rq(smp_processor_id())->rd;
 	int max_spare_cap_cpu_ls = -1, best_idle_cpu = -1;
 	unsigned long max_spare_cap_ls = 0, max_spare_cap_ls_cap = 0;
-	unsigned long target_cap = 0, min_pd_cap = 0, p_util;
-	unsigned long cpu_cap, util;
-	bool boosted, active_boosted_ls = false, prefer_prime_ls = false;
-	bool latency_sensitive = false, top_app = false;
+	unsigned long target_cap, min_pd_cap = 0;
+	unsigned long cpu_cap, util, base_energy = 0;
+	bool boosted, active_boosted_ls = false, latency_sensitive = false;
 	unsigned int min_exit_lat = UINT_MAX;
-	int cpu, best_energy_cpu = prev_cpu, best_thermal_cpu = -1;
-	unsigned long best_thermal_cap = 0;
+	int cpu, best_energy_cpu = prev_cpu;
 	struct cpuidle_state *idle;
 	struct sched_domain *sd;
 	struct perf_domain *pd;
@@ -8224,21 +8158,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		return cpu;
 	}
 
-	/*
-	 * Energy-aware wake-up happens on the lowest sched_domain starting
-	 * from sd_asym_cpucapacity spanning over this_cpu and prev_cpu.
-	 */
-	sd = rcu_dereference(*this_cpu_ptr(&sd_asym_cpucapacity));
-	while (sd && !cpumask_test_cpu(prev_cpu, sched_domain_span(sd)))
-		sd = sd->parent;
-	if (!sd)
-		goto fail;
-
-	latency_sensitive = uclamp_latency_sensitive(p);
-	top_app = sched_task_is_top_app(p);
-	boosted = uclamp_boosted(p);
-	p_util = task_util_est(p);
-
 	{
 		struct perf_domain *min_pd = pd, *it_pd;
 		unsigned long min_cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
@@ -8252,110 +8171,78 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 			}
 		}
 		min_pd_cap = min_cap;
-		active_boosted_ls = (latency_sensitive || top_app) &&
-				    (p_util >= ((min_pd_cap * 3) / 4) ||
-				     (boosted && p_util_min >= (min_pd_cap >> 1)));
-		prefer_prime_ls = active_boosted_ls &&
-				  (p_util >= ((rd->max_cpu_capacity * 9) / 20) ||
-				   p_util_min >= ((rd->max_cpu_capacity * 3) / 5));
-		/*
-		 * Android 15 / HyperOS frequently sets uclamp.latency_sensitive
-		 * on the entire top-app cgroup. Only bypass compute_energy() for
-		 * genuinely heavy or strongly boosted threads (active_boosted_ls)
-		 * so light daily UI/helper wakeups stay on the full EAS path and
-		 * do not wake rail-collapsed Big/Prime clusters.
-		 */
-		latency_sensitive = active_boosted_ls;
 
 		/*
-		 * Short-circuit to idle prev_cpu only if it is in min_pd or no
-		 * online CPU in min_pd & sd fits @p (avoiding CPU0 IRQ bias and
-		 * preventing false rd->overutilized trips from ignored RT/IRQ load).
+		 * Short-circuit to idle prev_cpu only if it is in the most
+		 * energy-efficient performance domain (min_pd), if the task cannot
+		 * run on min_pd, or if it exceeds min_pd capacity. Otherwise let
+		 * EAS evaluate energy savings to avoid pinning light tasks on
+		 * Big/Prime cores.
 		 */
-		if (!boosted && !active_boosted_ls && available_idle_cpu(prev_cpu) &&
+		if (!uclamp_boosted(p) && available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-		    util_fits_cpu(cpu_util_next(prev_cpu, p, prev_cpu),
-				  p_util_min, p_util_max, prev_cpu) > 0 &&
-		    !cpu_overutilized(prev_cpu) &&
-		    (prev_cpu != 0 ||
-		     capacity_of(0) >= ((arch_scale_cpu_capacity(0) * 15) >> 4))) {
-			bool min_pd_fits = false;
+		    task_fits_cpu(p, prev_cpu)) {
+			int min_cpu = cpumask_first_and(perf_domain_span(min_pd),
+							p->cpus_ptr);
 
-			if (!cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd))) {
-				for_each_cpu_and(cpu, perf_domain_span(min_pd),
-						 sched_domain_span(sd)) {
-					if (!cpumask_test_cpu(cpu, p->cpus_ptr))
-						continue;
-					if (task_fits_cpu(p, cpu)) {
-						min_pd_fits = true;
-						break;
-					}
-				}
-			}
-			idle = idle_get_state(cpu_rq(prev_cpu));
-			if ((!idle || idle->exit_latency <= 800) && !min_pd_fits) {
+			if (cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd)) ||
+			    min_cpu >= nr_cpu_ids ||
+			    !task_fits_cpu(p, min_cpu)) {
 				rcu_read_unlock();
 				return prev_cpu;
 			}
 		}
 
-		if (!latency_sensitive && !p_util && p_util_min == 0) {
-			int idle_c = -1;
-			unsigned int best_lat = UINT_MAX;
-			unsigned long best_cap = 0;
+		/*
+		 * Energy-aware wake-up happens on the lowest sched_domain starting
+		 * from sd_asym_cpucapacity spanning over this_cpu and prev_cpu.
+		 */
+		sd = rcu_dereference(*this_cpu_ptr(&sd_asym_cpucapacity));
+		while (sd && !cpumask_test_cpu(prev_cpu, sched_domain_span(sd)))
+			sd = sd->parent;
+		if (!sd)
+			goto fail;
+
+		if (!task_util_est(p) && p_util_min == 0) {
+			int idle_cpu = -1;
 
 			for_each_cpu_and(cpu, perf_domain_span(min_pd), sched_domain_span(sd)) {
-				unsigned int lat;
-				unsigned long cap;
-				bool better = false;
-
-				if (!cpumask_test_cpu(cpu, p->cpus_ptr) ||
-				    !available_idle_cpu(cpu))
+				if (!cpumask_test_cpu(cpu, p->cpus_ptr))
 					continue;
-
-				idle = idle_get_state(cpu_rq(cpu));
-				lat = idle ? idle->exit_latency : 0;
-				cap = capacity_of(cpu);
-
-				if (idle_c < 0)
-					better = true;
-				else if (lat != best_lat)
-					better = lat < best_lat;
-				else if ((cpu == 0) != (idle_c == 0))
-					better = cpu != 0;
-				else if (cap != best_cap)
-					better = cap > best_cap;
-				else if (cpu == prev_cpu)
-					better = true;
-
-				if (better) {
-					idle_c = cpu;
-					best_lat = lat;
-					best_cap = cap;
+				if (available_idle_cpu(cpu)) {
+					idle_cpu = cpu;
+					break;
 				}
 			}
-			if (idle_c >= 0) {
+			if (idle_cpu >= 0) {
 				rcu_read_unlock();
-				return idle_c;
+				return idle_cpu;
 			}
 		}
 	}
+
+	latency_sensitive = uclamp_latency_sensitive(p);
+	boosted = uclamp_boosted(p);
+	active_boosted_ls = latency_sensitive && boosted &&
+			    (task_util_est(p) >= (min_pd_cap >> 1) ||
+			     p_util_min >= min_pd_cap);
+	target_cap = boosted ? 0 : ULONG_MAX;
 
 	for (; pd; pd = pd->next) {
 		unsigned long cur_delta, spare_cap;
 		long prev_spare_cap = -1, max_spare_cap = -1;
 		unsigned long rq_util_min, rq_util_max;
-		unsigned long util_min = p_util_min, util_max = p_util_max;
+		unsigned long util_min, util_max;
 		unsigned long base_energy_pd = 0;
 		int max_spare_cap_cpu = -1;
 
 		/* Compute the 'base' energy of the pd, without @p */
-		if (!latency_sensitive)
+		if (!latency_sensitive) {
 			base_energy_pd = compute_energy(p, -1, pd);
+			base_energy += base_energy_pd;
+		}
 
 		for_each_cpu_and(cpu, perf_domain_span(pd), sched_domain_span(sd)) {
-			int fits;
-
 			if (!cpumask_test_cpu(cpu, p->cpus_ptr))
 				continue;
 
@@ -8376,6 +8263,13 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					util_min = p_util_min;
 					util_max = p_util_max;
 				} else {
+					/*
+					 * Open code uclamp_rq_util_with() except for
+					 * the clamp() part. Ie: apply max aggregation
+					 * only. util_fits_cpu() logic requires to
+					 * operate on non clamped util but must use the
+					 * max-aggregated uclamp_{min, max}.
+					 */
 					rq_util_min = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MIN);
 					rq_util_max = uclamp_rq_get(cpu_rq(cpu), UCLAMP_MAX);
 
@@ -8383,43 +8277,29 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					util_max = max(rq_util_max, p_util_max);
 				}
 			}
-			fits = util_fits_cpu(util, util_min, util_max, cpu);
-			if (!fits)
+			if (!util_fits_cpu(util, util_min, util_max, cpu))
 				continue;
-			if (fits < 0) {
-				/*
-				 * Thermal-pressure-only mismatch: track highest
-				 * actual-capacity fallback CPU so >40C throttling
-				 * never traps tasks on a saturated LITTLE core or
-				 * overheating Prime core.
-				 */
-				if (cpu_cap > best_thermal_cap ||
-				    (cpu_cap == best_thermal_cap &&
-				     available_idle_cpu(cpu))) {
-					best_thermal_cap = cpu_cap;
-					best_thermal_cpu = cpu;
-				}
-				continue;
-			}
 
 			if (!latency_sensitive) {
 				if (cpu == prev_cpu) {
 					/* Always use prev_cpu as a candidate. */
 					prev_spare_cap = spare_cap;
 					prev_delta = compute_energy(p, prev_cpu, pd);
-					/* Upstream 619e090c8e40 (Pierre Gondois): guard negative delta */
-					if (prev_delta < base_energy_pd)
-						goto unlock_prev;
 					prev_delta -= base_energy_pd;
 					best_delta = min(best_delta, prev_delta);
 				} else if ((long)spare_cap > max_spare_cap) {
+					/*
+					 * Find the CPU with the maximum spare capacity
+					 * among the remaining CPUs in the performance
+					 * domain.
+					 */
 					max_spare_cap = spare_cap;
 					max_spare_cap_cpu = cpu;
 				}
 				continue;
 			}
 
-			if (available_idle_cpu(cpu)) {
+			if (idle_cpu(cpu)) {
 				unsigned int exit_lat;
 
 				cpu_cap = capacity_orig_of(cpu);
@@ -8427,61 +8307,57 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				exit_lat = idle ? idle->exit_latency : 0;
 
 				/*
-				 * Explicit tier ranking for active foreground LS tasks:
-				 *   Heavy (>=60% max_cap, prefer_prime_ls): Prime > Big > LITTLE
-				 *   Medium (active_boosted_ls):             Big > Prime > LITTLE
-				 * Unboosted light LS tasks prefer lowest exit_lat,
-				 * tie-breaking toward smaller cpu_cap then prev_cpu.
+				 * Prioritize lowest C-state wakeup latency among
+				 * CPUs that satisfy util_fits_cpu(); break equal-
+				 * latency ties by capacity (largest for boosted,
+				 * smallest for unboosted) so deep-sleeping Prime
+				 * cores do not preempt awake/WFI Big cores or trap
+				 * light boosted helpers. For active boosted
+				 * top-app tasks (>=25% LITTLE cap), keep
+				 * shallow-idle (<=100us) Big/Prime cores ahead
+				 * of WFI LITTLE regardless of PD scan order.
 				 */
-				if (active_boosted_ls) {
-					bool light_ls = p_util < ((min_pd_cap * 3) / 4);
-					int cur_tier = 0, best_tier = -1;
+				if (active_boosted_ls && best_idle_cpu >= 0) {
+					if (target_cap > min_pd_cap &&
+					    min_exit_lat <= 100 &&
+					    cpu_cap == min_pd_cap)
+						continue;
+					if (target_cap == min_pd_cap &&
+					    cpu_cap > min_pd_cap &&
+					    exit_lat <= 100)
+						goto select_ls_idle;
+				}
+				if (exit_lat > min_exit_lat)
+					continue;
+				if (exit_lat == min_exit_lat) {
+					/*
+					 * Avoid shoving every boosted top-app
+					 * helper onto Prime first: pick the
+					 * smallest fitting tier (or Big before
+					 * Prime for active_boosted_ls) so
+					 * Prime stays cool for truly heavy
+					 * threads.
+					 */
+					if (active_boosted_ls) {
+						int cur_tier = (cpu_cap > min_pd_cap) ?
+							((cpu_cap < rd->max_cpu_capacity) ? 2 : 1) : 0;
+						int best_tier = (target_cap > min_pd_cap) ?
+							((target_cap < rd->max_cpu_capacity) ? 2 : 1) : 0;
 
-					if (cpu_cap > min_pd_cap) {
-						bool is_pref = prefer_prime_ls ?
-							(cpu_cap >= rd->max_cpu_capacity) :
-							(cpu_cap < rd->max_cpu_capacity);
-						bool is_shallow = exit_lat <= 100;
-
-						cur_tier = (light_ls && !is_shallow) ?
-							1 : ((is_shallow ? 3 : 1) + (is_pref ? 1 : 0));
-					} else if (light_ls && exit_lat <= 100) {
-						cur_tier = 2;
-					}
-					if (best_idle_cpu >= 0) {
-						if (target_cap > min_pd_cap) {
-							bool is_pref = prefer_prime_ls ?
-								(target_cap >= rd->max_cpu_capacity) :
-								(target_cap < rd->max_cpu_capacity);
-							bool is_shallow = min_exit_lat <= 100;
-
-							best_tier = (light_ls && !is_shallow) ?
-								1 : ((is_shallow ? 3 : 1) + (is_pref ? 1 : 0));
-						} else {
-							best_tier = (light_ls && min_exit_lat <= 100) ? 2 : 0;
-						}
-					}
-
-					if (best_idle_cpu >= 0) {
 						if (cur_tier < best_tier)
 							continue;
-						if (cur_tier == best_tier) {
-							if (exit_lat > min_exit_lat)
-								continue;
-							if (exit_lat == min_exit_lat) {
-								if (cur_tier > 0 ?
-								    (prefer_prime_ls ? (cpu_cap < target_cap) : (cpu_cap > target_cap)) :
-								    (cpu_cap < target_cap))
-									continue;
-								if (cpu_cap == target_cap &&
-								    cpu != prev_cpu &&
-								    best_idle_cpu == prev_cpu)
-									continue;
-							}
-						}
+						if (cur_tier == best_tier &&
+						    cpu_cap > target_cap)
+							continue;
+					} else if (cpu_cap > target_cap) {
+						continue;
 					}
+					if (cpu_cap == target_cap && cpu != prev_cpu &&
+					    best_idle_cpu == prev_cpu)
+						continue;
 				}
 
+select_ls_idle:
 				min_exit_lat = exit_lat;
 				target_cap = cpu_cap;
 				best_idle_cpu = cpu;
@@ -8490,10 +8366,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 				bool take_ls = false;
 
 				/*
-				 * When all fitting CPUs are busy, rank preferred
-				 * tier (Big > Prime for medium, Prime > Big for
-				 * heavy) ahead of raw spare capacity so Prime
-				 * does not absorb every busy wakeup and overheat.
+				 * When all fitting CPUs are busy, avoid
+				 * dumping every latency-sensitive thread onto
+				 * Prime merely because Prime has the largest
+				 * raw spare capacity: prefer Big over Prime
+				 * for active boosted tasks, and smaller
+				 * fitting tiers for light tasks.
 				 */
 				if (max_spare_cap_cpu_ls < 0) {
 					take_ls = true;
@@ -8503,16 +8381,18 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 					if (cur_non_little != best_non_little) {
 						take_ls = cur_non_little;
-					} else if (cur_non_little && cur_cap != max_spare_cap_ls_cap) {
-						take_ls = prefer_prime_ls ?
-							(cur_cap > max_spare_cap_ls_cap) :
-							(cur_cap < max_spare_cap_ls_cap);
 					} else if (spare_cap > max_spare_cap_ls) {
 						take_ls = true;
-					} else if (spare_cap == max_spare_cap_ls &&
-						   cpu == prev_cpu) {
-						take_ls = true;
+					} else if (spare_cap == max_spare_cap_ls) {
+						if (cur_cap < max_spare_cap_ls_cap ||
+						    (cur_cap == max_spare_cap_ls_cap &&
+						     cpu == prev_cpu))
+							take_ls = true;
 					}
+				} else if (cur_cap < max_spare_cap_ls_cap ||
+					   (cur_cap == max_spare_cap_ls_cap &&
+					    spare_cap > max_spare_cap_ls)) {
+					take_ls = true;
 				}
 
 				if (take_ls) {
@@ -8527,9 +8407,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		if (!latency_sensitive && max_spare_cap_cpu >= 0 &&
 		    max_spare_cap > prev_spare_cap) {
 			cur_delta = compute_energy(p, max_spare_cap_cpu, pd);
-			/* Upstream 619e090c8e40 (Pierre Gondois): guard negative delta */
-			if (cur_delta < base_energy_pd)
-				goto unlock_prev;
 			cur_delta -= base_energy_pd;
 			if (cur_delta < best_delta) {
 				best_delta = cur_delta;
@@ -8542,25 +8419,32 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	if (latency_sensitive) {
 		if (best_idle_cpu >= 0)
 			return best_idle_cpu;
-		if (max_spare_cap_cpu_ls >= 0)
-			return max_spare_cap_cpu_ls;
-		return best_thermal_cpu >= 0 ? best_thermal_cpu : prev_cpu;
+		return max_spare_cap_cpu_ls >= 0 ? max_spare_cap_cpu_ls : prev_cpu;
 	}
 
 	/*
-	 * Upstream b812fc9768e0 (Vincent Donnefort): keep zero-margin EAS
-	 * placement so tasks migrate cleanly both upward for UI/game bursts
-	 * and downward back to LITTLE when idle.
+	 * Pick the best CPU if prev_cpu cannot be used, or if it saves at
+	 * least the required energy margin.
+	 *
+	 * BACKPORT (Linux 6.12 dynamic energy margin):
+	 * Scale the migration threshold by task utilization so lightweight
+	 * tasks (UI events, touch, background threads) do not oscillate between
+	 * CPU clusters over tiny marginal energy deltas.
 	 */
-	if (best_delta < prev_delta)
+	if (prev_delta == ULONG_MAX)
 		return best_energy_cpu;
-	if (prev_delta == ULONG_MAX && best_thermal_cpu >= 0)
-		return best_thermal_cpu;
 
-	return prev_cpu;
+	{
+		unsigned long margin = (prev_delta + base_energy) >> 4;
+		unsigned long task_util = task_util_est(p);
 
-unlock_prev:
-	rcu_read_unlock();
+		if (task_util < 128)
+			margin += (margin >> 1); /* +50% margin for small tasks to prevent thrashing */
+
+		if ((prev_delta - best_delta) > margin)
+			return best_energy_cpu;
+	}
+
 	return prev_cpu;
 
 fail:
@@ -8750,6 +8634,12 @@ static void set_next_buddy(struct sched_entity *se)
 	}
 }
 
+static void set_skip_buddy(struct sched_entity *se)
+{
+	for_each_sched_entity(se)
+		cfs_rq_of(se)->skip = se;
+}
+
 /*
  * Preempt the current task with a newly woken task if needed:
  */
@@ -8815,8 +8705,8 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 * unboosted non-latency-sensitive wakeups cannot preempt boosted or
 	 * latency-sensitive running tasks of equal or higher static prio.
 	 */
-	if ((!uclamp_boosted(curr) && !sched_task_is_fg_protected(curr)) ||
-	    uclamp_boosted(p) || sched_task_is_fg_protected(p) ||
+	if ((!uclamp_boosted(curr) && !uclamp_latency_sensitive(curr)) ||
+	    uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
 	    p->prio < curr->prio) {
 		if (do_preempt_weight(cfs_rq_of(pse), pse, se))
 			goto preempt;
@@ -8826,26 +8716,19 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	/*
 	 * EEVDF wakeup preemption: an eligible wakee preempts only when its
 	 * deadline advantage over the current entity exceeds one wakeup
-	 * granularity (virtual, of the wakee). Protect foreground/top-app
-	 * tasks from cross-cgroup preemption by unboosted background userspace
-	 * wakeups, without starving kernel threads (ksoftirqd, RCU, I/O).
+	 * granularity (virtual, of the wakee). Without the guard, two
+	 * interacting tasks with near-equal vruntimes preempt each other on
+	 * every wakeup -- a ping-pong that keeps light pairs (binder,
+	 * RenderThread) from settling and raises screen-off power. CFS had
+	 * this guard via wakeup_preempt_entity(); upstream EEVDF has it via
+	 * do_preempt_short/protect_slice, which depends on DELAY_DEQUEUE
+	 * infrastructure this 5.10 backport does not carry.
 	 */
-	if (!entity_is_task(se) && !(p->flags & PF_KTHREAD) &&
-	    (uclamp_boosted(curr) || sched_task_is_fg_protected(curr)) &&
-	    !uclamp_boosted(p) && !sched_task_is_fg_protected(p) &&
+	if (!entity_is_task(se) &&
+	    (uclamp_boosted(curr) || uclamp_latency_sensitive(curr)) &&
+	    !uclamp_boosted(p) && !uclamp_latency_sensitive(p) &&
 	    p->prio >= curr->prio)
 		return;
-
-	if (!uclamp_boosted(curr) && !sched_task_is_fg_protected(curr) &&
-	    (((uclamp_boosted(p) || sched_task_is_fg_protected(p)) &&
-	      p->prio <= curr->prio) ||
-	     (task_nice(p) <= -10 && p->prio < curr->prio)) &&
-	    entity_eligible(cfs_rq_of(pse), pse) &&
-	    (s64)(se->deadline - pse->deadline) >= 0) {
-		if (!next_buddy_marked)
-			set_next_buddy(pse);
-		goto preempt;
-	}
 
 	if (entity_eligible(cfs_rq_of(pse), pse) &&
 	    (s64)(se->deadline - pse->deadline) >
@@ -8859,10 +8742,10 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 
 preempt:
 	/*
-	 * Break RUN_TO_PARITY protection on curr's full entity chain so
+	 * Break RUN_TO_PARITY protection on curr's entity chain so
 	 * __pick_eevdf() honors this wakeup preemption on __schedule().
 	 */
-	clear_run_to_parity(&curr->se);
+	clear_run_to_parity(se);
 	resched_curr(rq);
 	/*
 	 * Only set the backward buddy when the current task is still
@@ -8879,21 +8762,6 @@ preempt:
 	if (sched_feat(LAST_BUDDY) && scale && entity_is_task(se))
 		set_last_buddy(se);
 }
-
-#ifdef CONFIG_FAIR_GROUP_SCHED
-/*
- * Keep prev_sum_exec_runtime and EEVDF RUN_TO_PARITY state current on
- * entities that stayed selected across pick_next_task_fair() without passing
- * through set_next_entity(), avoiding perpetual per-tick check_preempt_tick()
- * reschedules on long-running foreground/game threads.
- */
-static inline void refresh_curr_entity_slice(struct sched_entity *se)
-{
-	se->prev_sum_exec_runtime = se->sum_exec_runtime;
-	if (sched_feat(RUN_TO_PARITY))
-		se->vlag = se->deadline;
-}
-#endif
 
 struct task_struct *
 pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
@@ -8981,11 +8849,6 @@ again:
 
 		put_prev_entity(cfs_rq, pse);
 		set_next_entity(cfs_rq, se);
-		for (se = parent_entity(se); se; se = parent_entity(se))
-			refresh_curr_entity_slice(se);
-	} else {
-		for_each_sched_entity(se)
-			refresh_curr_entity_slice(se);
 	}
 
 	goto done;
@@ -9122,6 +8985,8 @@ static void yield_task_fair(struct rq *rq)
 		se->deadline += calc_delta_fair(se->slice, se);
 		update_min_vruntime(cfs_rq);
 	}
+
+	set_skip_buddy(se);
 }
 
 static bool yield_to_task_fair(struct rq *rq, struct task_struct *p)
@@ -10112,20 +9977,17 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 		for (; pd; pd = pd->next) {
 			struct cpumask *pd_span = perf_domain_span(pd);
 			unsigned long pd_cap_orig, pd_therm, pd_cap;
-			int pd_cpu = cpumask_first_and(pd_span, cpu_online_mask);
 
-			if (pd_cpu >= nr_cpu_ids)
-				continue;
-
-			pd_cap_orig = arch_scale_cpu_capacity(pd_cpu);
+			cpu = cpumask_any(pd_span);
+			pd_cap_orig = arch_scale_cpu_capacity(cpu);
 
 			if (capacity_orig < pd_cap_orig)
 				continue;
 
-			pd_therm = thermal_load_avg(cpu_rq(pd_cpu));
+			pd_therm = thermal_load_avg(cpu_rq(cpu));
 			pd_cap = pd_cap_orig > pd_therm ? pd_cap_orig - pd_therm : 0;
 
-			if (pd_cap > inv_cap + (capacity_orig >> 3)) {
+			if (pd_cap > inv_cap + (capacity_orig >> 4)) {
 				rq->cpu_capacity_inverted = inv_cap;
 				break;
 			}
@@ -10987,7 +10849,7 @@ next_group:
 		struct root_domain *rd = env->dst_rq->rd;
 
 		/* update overload indicator if we are at root domain */
-		set_rd_overload(rd, sg_status & SG_OVERLOAD);
+		WRITE_ONCE(rd->overload, sg_status & SG_OVERLOAD);
 
 		/* Update over-utilization (tipping point, U >= 0) indicator */
 		set_rd_overutilized_status(rd, sg_status & SG_OVERUTILIZED);
@@ -11537,15 +11399,9 @@ static int should_we_balance(struct lb_env *env)
 	/*
 	 * In the newly idle case, we will allow all the CPUs
 	 * to do the newly idle load balance.
-	 *
-	 * However, we bail out if we already have tasks or a wakeup pending,
-	 * to optimize wakeup latency.
 	 */
-	if (env->idle == CPU_NEWLY_IDLE) {
-		if (env->dst_rq->nr_running > 0 || env->dst_rq->ttwu_pending)
-			return 0;
+	if (env->idle == CPU_NEWLY_IDLE)
 		return 1;
-	}
 
 	/* Try to find first idle CPU */
 	for_each_cpu_and(cpu, group_balance_mask(sg), env->cpus) {
@@ -12183,9 +12039,7 @@ static void nohz_balancer_kick(struct rq *rq)
 	if (done)
 		goto out;
 
-	if (rq->nr_running >= 2 &&
-	    (!sched_energy_enabled() || READ_ONCE(rq->rd->overutilized) ||
-	     rq->nr_running >= 3)) {
+	if (rq->nr_running >= 2) {
 		flags = NOHZ_STATS_KICK | NOHZ_BALANCE_KICK;
 		goto out;
 	}
@@ -12601,21 +12455,12 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	int pulled_task = 0;
 	u64 curr_cost = 0;
 	int done = 0;
-	bool updated_next_balance = false;
 
 	trace_android_rvh_sched_newidle_balance(this_rq, rf, &pulled_task, &done);
 	if (done)
 		return pulled_task;
 
 	update_misfit_status(NULL, this_rq);
-
-	/*
-	 * There is a task waiting to run. No need to search for one.
-	 * Return 0; the task will be enqueued when switching to idle.
-	 */
-	if (this_rq->ttwu_pending)
-		return 0;
-
 	/*
 	 * We must set idle_stamp _before_ calling idle_balance(), such that we
 	 * measure the duration of idle_balance() as idle time.
@@ -12638,8 +12483,16 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 
 	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
 	    (!READ_ONCE(this_rq->rd->overload) &&
-	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized))))
+	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized)))) {
+
+		rcu_read_lock();
+		sd = rcu_dereference_check_sched_domain(this_rq->sd);
+		if (sd)
+			update_next_balance(sd, &next_balance);
+		rcu_read_unlock();
+
 		goto out;
+	}
 
 	raw_spin_unlock(&this_rq->lock);
 
@@ -12649,8 +12502,10 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 		int continue_balancing = 1;
 		u64 t0, domain_cost;
 
-		if (this_rq->avg_idle < curr_cost + sd->max_newidle_lb_cost)
+		if (this_rq->avg_idle < curr_cost + sd->max_newidle_lb_cost) {
+			update_next_balance(sd, &next_balance);
 			break;
+		}
 
 		if (sd->flags & SD_BALANCE_NEWIDLE) {
 			t0 = sched_clock_cpu(this_cpu);
@@ -12664,17 +12519,15 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 				sd->max_newidle_lb_cost = domain_cost;
 
 			curr_cost += domain_cost;
-			sd->last_balance = jiffies;
-			update_next_balance(sd, &next_balance);
-			updated_next_balance = true;
 		}
+
+		update_next_balance(sd, &next_balance);
 
 		/*
 		 * Stop searching for tasks to pull if there are
 		 * now runnable tasks on this rq.
 		 */
-		if (pulled_task || this_rq->nr_running > 0 ||
-		    this_rq->ttwu_pending)
+		if (pulled_task || this_rq->nr_running > 0)
 			break;
 	}
 	rcu_read_unlock();
@@ -12694,15 +12547,14 @@ out:
 		pulled_task = 1;
 
 	/* Move the next balance forward */
-	if (updated_next_balance &&
-	    time_after(this_rq->next_balance, next_balance))
+	if (time_after(this_rq->next_balance, next_balance))
 		this_rq->next_balance = next_balance;
 
 	/* Is there a task of a high priority class? */
 	if (this_rq->nr_running != this_rq->cfs.h_nr_running)
 		pulled_task = -1;
 
-	if (pulled_task || this_rq->ttwu_pending)
+	if (pulled_task)
 		this_rq->idle_stamp = 0;
 	else
 		nohz_newidle_balance(this_rq);
@@ -12993,15 +12845,9 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
 #ifdef CONFIG_SCHED_BORE
 	/*
 	 * Switched out of another class: reset the BORE state the memcpy
-	 * of a switched-in task may carry and clear any stale demoted load.
+	 * of a switched-in task may carry (upstream 7.0.0 reset_task_bore).
 	 */
-	{
-		bool had_score = p->se.burst_score != 0;
-
-		reset_task_bore(p);
-		if (had_score)
-			reweight_task_by_prio(p, effective_prio_bore(p));
-	}
+	reset_task_bore(p);
 #endif /* CONFIG_SCHED_BORE */
 
 	if (task_on_rq_queued(p)) {
@@ -13078,22 +12924,6 @@ static void task_move_group_fair(struct task_struct *p)
 	p->se.avg.last_update_time = 0;
 #endif
 	attach_task_cfs_rq(p);
-
-#ifdef CONFIG_SCHED_BORE
-	/* Clear stale background BORE demotion after attaching to the new cfs_rq */
-	if (!task_is_bore_eligible(p) &&
-	    (p->se.burst_score || p->se.burst_penalty || p->se.curr_burst_penalty)) {
-		bool had_score = p->se.burst_score != 0;
-
-		p->se.burst_score = 0;
-		p->se.burst_penalty = 0;
-		p->se.curr_burst_penalty = 0;
-		p->se.prev_burst_penalty = 0;
-		p->se.burst_time = 0;
-		if (had_score)
-			reweight_task_by_prio(p, effective_prio_bore(p));
-	}
-#endif
 }
 
 static void task_change_group_fair(struct task_struct *p, int type)
