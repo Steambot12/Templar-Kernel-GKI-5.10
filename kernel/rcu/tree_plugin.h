@@ -1911,9 +1911,12 @@ static bool rcu_nocb_try_bypass(struct rcu_data *rdp, struct rcu_head *rhp,
 	    (ncbs &&  bypass_is_lazy &&
 	     (time_after(j, READ_ONCE(rdp->nocb_bypass_first) + rcu_get_jiffies_lazy_flush()))) ||
 	    ncbs >= qhimark) {
+		bool was_alldone_flush;
+
 		rcu_nocb_lock(rdp);
+		was_alldone_flush = !rcu_segcblist_pend_cbs(&rdp->cblist);
 		if (!rcu_nocb_flush_bypass(rdp, rhp, j, lazy)) {
-			*was_alldone = !rcu_segcblist_pend_cbs(&rdp->cblist);
+			*was_alldone = was_alldone_flush;
 			if (*was_alldone)
 				trace_rcu_nocb_wake(rcu_state.name, rdp->cpu,
 						    TPS("FirstQ"));
@@ -1926,7 +1929,10 @@ static bool rcu_nocb_try_bypass(struct rcu_data *rdp, struct rcu_head *rhp,
 			rcu_advance_cbs_nowake(rdp->mynode, rdp);
 			rdp->nocb_gp_adv_time = j;
 		}
-		rcu_nocb_unlock_irqrestore(rdp, flags);
+		if (was_alldone_flush && rcu_segcblist_pend_cbs(&rdp->cblist))
+			__call_rcu_nocb_wake(rdp, true, flags);
+		else
+			rcu_nocb_unlock_irqrestore(rdp, flags);
 		return true; // Callback already enqueued.
 	}
 
