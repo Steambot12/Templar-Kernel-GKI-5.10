@@ -2612,14 +2612,19 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline bool uclamp_latency_sensitive(struct task_struct *p)
 {
-	struct cgroup_subsys_state *css = task_css(p, cpu_cgrp_id);
+	struct cgroup_subsys_state *css;
 	struct task_group *tg;
+	bool latency_sensitive = false;
 
-	if (!css)
-		return false;
-	tg = container_of(css, struct task_group, css);
+	rcu_read_lock();
+	css = task_css(p, cpu_cgrp_id);
+	if (css) {
+		tg = container_of(css, struct task_group, css);
+		latency_sensitive = READ_ONCE(tg->latency_sensitive);
+	}
+	rcu_read_unlock();
 
-	return tg->latency_sensitive;
+	return latency_sensitive;
 }
 #else
 static inline bool uclamp_latency_sensitive(struct task_struct *p)

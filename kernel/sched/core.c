@@ -5294,6 +5294,15 @@ void set_user_nice(struct task_struct *p, long nice)
 		put_prev_task(rq, p);
 
 	p->static_prio = NICE_TO_PRIO(nice);
+#ifdef CONFIG_SCHED_BORE
+	if (nice < 0 && p->se.burst_score) {
+		p->se.burst_score = 0;
+		p->se.burst_penalty = 0;
+		p->se.curr_burst_penalty = 0;
+		p->se.prev_burst_penalty = 0;
+		p->se.burst_time = 0;
+	}
+#endif /* CONFIG_SCHED_BORE */
 	set_load_weight(p);
 	old_prio = p->prio;
 	p->prio = effective_prio(p);
