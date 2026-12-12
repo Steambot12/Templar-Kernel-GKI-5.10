@@ -122,12 +122,12 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (UI thread, RenderThread, hwuiTask); also passed to the
  * android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 1000000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
 
-const_debug unsigned int sysctl_sched_migration_cost	= 250000UL;
+const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
 
-int sched_thermal_decay_shift = 4;
+int sched_thermal_decay_shift;
 static int __init setup_sched_thermal_decay_shift(char *str)
 {
 	int _shift = 0;
@@ -599,7 +599,7 @@ uint __read_mostly sched_burst_cache_lifetime   = 75000000;
  * roughly an eighth of a 120Hz frame so background sleepers cannot overtake
  * active foreground render threads in equal-weight wakeup races.
  */
-uint __read_mostly sched_credit_cap_us          = 1000;
+uint __read_mostly sched_credit_cap_us          = 0;
 
 #define BURST_INHERIT_SCAN_LIMIT 63
 
@@ -807,9 +807,9 @@ u64 bore_credit_ns(struct task_struct *p)
 	u64 slept = 0, credit = 0;
 
 	if (p->credit_sleep) {
-		slept = rq_clock(task_rq(p)) - p->credit_sleep;
+		slept = sched_clock() - p->credit_sleep;
+		p->credit_sleep = 0;
 		if ((s64)slept > 0) {
-			p->credit_sleep = 0;
 			/*
 			 * BORE 7.0.0 credit guard: only non-idle policies earn
 			 * deadline credit.  SCHED_IDLE background threads
@@ -821,8 +821,6 @@ u64 bore_credit_ns(struct task_struct *p)
 			if (!task_has_idle_policy(p) &&
 			    p->se.load.weight >= scale_load(WEIGHT_IDLEPRIO))
 				credit = slept < cap ? slept : cap;
-		} else {
-			slept = 0;
 		}
 	}
 
@@ -1255,6 +1253,9 @@ static inline bool do_preempt_weight(struct cfs_rq *cfs_rq,
 		return false;
 
 	if (!static_branch_likely(&sched_burst_protect_slice_cond_key))
+		return false;
+
+	if (!entity_is_task(pse) || !entity_is_task(se))
 		return false;
 
 	/*
@@ -3998,11 +3999,14 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 		 */
 		s64 limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
 		s64 vlag = clamp(se->vlag, -limit, limit);
+		s64 vslice = clamp((s64)(se->deadline - se->vruntime), -limit, limit);
 
 		se->vlag = div_s64(vlag * se->load.weight, weight);
+		vslice = div_s64(vslice * se->load.weight, weight);
 		update_load_set(&se->load, weight);
 		limit = calc_delta_fair(max_t(u64, 2 * se->slice, TICK_NSEC), se);
 		se->vlag = clamp(se->vlag, -limit, limit);
+		se->deadline = se->vruntime + vslice;
 	}
 
 	trace_android_vh_reweight_entity(se);
@@ -5298,17 +5302,11 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 
 	/*
 	 * EEVDF: new tasks start with half a slice for gentler entry.
-	 * BORE: wakeups also enter with half a slice, except futex
-	 * waiters which keep the full window -- their deadline bounds the
-	 * wakeup latency of the whole waiter chain (binder, GPU fences).
+	 * Wakeups keep the full virtual slice so wakeup_granularity and
+	 * futex/GPU-fence waiters are never penalized.
 	 */
 	if (sched_feat(PLACE_DEADLINE_INITIAL) && initial)
 		vslice /= 2;
-#ifdef CONFIG_SCHED_BORE
-	else if (static_branch_likely(&sched_bore_key) &&
-		 !(entity_is_task(se) && task_of(se)->futex_waiting))
-		vslice /= 2;
-#endif /* CONFIG_SCHED_BORE */
 
 	/*
 	 * EEVDF virtual deadline: vd_i = ve_i + r_i / w_i
@@ -5541,12 +5539,12 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 
 	/*
 	 * EEVDF: save the entity's lag before removing it from the
-	 * runqueue, so place_entity() can restore it on wakeup.
+	 * runqueue, so place_entity() or off-rq reweight_entity() sees
+	 * a valid lag rather than a stale RUN_TO_PARITY deadline.
 	 * Must happen while the entity is still on_rq so
 	 * avg_vruntime() includes it.
 	 */
-	if (flags & DEQUEUE_SLEEP)
-		update_entity_lag(cfs_rq, se);
+	update_entity_lag(cfs_rq, se);
 
 	if (se != cfs_rq->curr)
 		__dequeue_entity(cfs_rq, se);
@@ -5579,6 +5577,17 @@ dequeue_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 		update_min_vruntime(cfs_rq);
 }
 
+static inline void clear_run_to_parity(struct sched_entity *se)
+{
+	if (!sched_feat(RUN_TO_PARITY) || !se)
+		return;
+
+	for_each_sched_entity(se) {
+		if (se->vlag == se->deadline)
+			se->vlag = se->deadline - 1;
+	}
+}
+
 /*
  * Preempt the current task with a newly woken task if needed.
  *
@@ -5606,6 +5615,7 @@ check_preempt_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 	 * that alter ideal_runtime.
 	 */
 	if (delta_exec > ideal_runtime) {
+		clear_run_to_parity(curr);
 		resched_curr(rq_of(cfs_rq));
 		clear_buddies(cfs_rq, curr);
 		return;
@@ -5622,6 +5632,7 @@ check_preempt_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr)
 	 * EEVDF: if the current entity is no longer eligible, preempt.
 	 */
 	if (!entity_eligible(cfs_rq, curr)) {
+		clear_run_to_parity(curr);
 		resched_curr(rq_of(cfs_rq));
 		clear_buddies(cfs_rq, curr);
 	}
@@ -5664,7 +5675,8 @@ void set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	 * vlag == deadline to detect "deadline hasn't changed since pick",
 	 * meaning the entity hasn't exhausted its slice yet.
 	 */
-	se->vlag = se->deadline;
+	if (sched_feat(RUN_TO_PARITY))
+		se->vlag = se->deadline;
 }
 EXPORT_SYMBOL_GPL(set_next_entity);
 
@@ -6983,7 +6995,7 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		if (cfs_rq->curr == se)
 			update_curr(cfs_rq);
 		/* 7.0.0: stamp the sleep time for the wakeup credit. */
-		bore_note_sleep(p, rq_clock(rq));
+		bore_note_sleep(p, sched_clock());
 		restart_burst_bore(p);
 	}
 #endif /* CONFIG_SCHED_BORE */
@@ -7592,7 +7604,8 @@ static inline bool sched_prefer_small_cpu(struct task_struct *p, int cpu)
 	if (!sched_energy_enabled())
 		return true;
 
-	return !uclamp_boosted(p) && READ_ONCE(cpu_rq(cpu)->rd->overutilized);
+	return !uclamp_boosted(p) && !uclamp_latency_sensitive(p) &&
+	       READ_ONCE(cpu_rq(cpu)->rd->overutilized);
 }
 
 /*
@@ -7605,10 +7618,10 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 {
 	unsigned long task_util, util_min, util_max, best_cap = 0;
 	bool prefer_small = sched_prefer_small_cpu(p, target);
-	bool prefer_big = !prefer_small && uclamp_boosted(p);
-	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
 	unsigned long max_cap = cpu_rq(target)->rd->max_cpu_capacity;
 	unsigned long big_cap_thresh = (max_cap * 3) / 5;
+	bool prefer_big;
+	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
 	unsigned int fit_exit_lat = UINT_MAX;
 	int cpu, best_cpu = -1, fit_cpu = -1;
 	struct cpumask *cpus;
@@ -7619,6 +7632,9 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	task_util = task_util_est(p);
 	util_min = uclamp_eff_value(p, UCLAMP_MIN);
 	util_max = uclamp_eff_value(p, UCLAMP_MAX);
+	prefer_big = !prefer_small && uclamp_boosted(p) &&
+		     (task_util >= (big_cap_thresh >> 1) ||
+		      util_min >= big_cap_thresh);
 
 	for_each_cpu_wrap(cpu, cpus, target) {
 		unsigned long cpu_cap = capacity_of(cpu);
@@ -8381,15 +8397,19 @@ select_ls_idle:
 				if (max_spare_cap_cpu_ls < 0) {
 					take_ls = true;
 				} else if (active_boosted_ls) {
-					int cur_rank = (cur_cap == min_pd_cap) ? 0 :
-						(cur_cap < rd->max_cpu_capacity ? 2 : 1);
-					int best_rank = (max_spare_cap_ls_cap == min_pd_cap) ? 0 :
-						(max_spare_cap_ls_cap < rd->max_cpu_capacity ? 2 : 1);
+					bool cur_non_little = cur_cap > min_pd_cap;
+					bool best_non_little = max_spare_cap_ls_cap > min_pd_cap;
 
-					if (cur_rank > best_rank ||
-					    (cur_rank == best_rank &&
-					     spare_cap > max_spare_cap_ls))
+					if (cur_non_little != best_non_little) {
+						take_ls = cur_non_little;
+					} else if (spare_cap > max_spare_cap_ls) {
 						take_ls = true;
+					} else if (spare_cap == max_spare_cap_ls) {
+						if (cur_cap < max_spare_cap_ls_cap ||
+						    (cur_cap == max_spare_cap_ls_cap &&
+						     cpu == prev_cpu))
+							take_ls = true;
+					}
 				} else if (cur_cap < max_spare_cap_ls_cap ||
 					   (cur_cap == max_spare_cap_ls_cap &&
 					    spare_cap > max_spare_cap_ls)) {
@@ -8702,10 +8722,16 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 #ifdef CONFIG_SCHED_BORE
 	/*
 	 * BORE 7.0.0 protect_slice_lv: a heavier wakee overrides current's
-	 * slice protection even inside the wakeup-granularity window.
+	 * slice protection even inside the wakeup-granularity window, except
+	 * unboosted non-latency-sensitive wakeups cannot preempt boosted or
+	 * latency-sensitive running tasks of equal or higher static prio.
 	 */
-	if (do_preempt_weight(cfs_rq_of(pse), pse, se))
-		goto preempt;
+	if ((!uclamp_boosted(curr) && !uclamp_latency_sensitive(curr)) ||
+	    uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
+	    p->prio < curr->prio) {
+		if (do_preempt_weight(cfs_rq_of(pse), pse, se))
+			goto preempt;
+	}
 #endif /* CONFIG_SCHED_BORE */
 
 	/*
@@ -8734,14 +8760,7 @@ preempt:
 	 * Break RUN_TO_PARITY protection on curr's entity chain so
 	 * __pick_eevdf() honors this wakeup preemption on __schedule().
 	 */
-	if (sched_feat(RUN_TO_PARITY) && se) {
-		struct sched_entity *cse = se;
-
-		for_each_sched_entity(cse) {
-			if (cse->vlag == cse->deadline)
-				cse->vlag = cse->deadline - 1;
-		}
-	}
+	clear_run_to_parity(se);
 	resched_curr(rq);
 	/*
 	 * Only set the backward buddy when the current task is still
@@ -8976,6 +8995,7 @@ static void yield_task_fair(struct rq *rq)
 	 * ends up quickly running away.
 	 */
 	if (entity_eligible(cfs_rq, se)) {
+		clear_run_to_parity(se);
 		se->vruntime = se->deadline;
 		se->deadline += calc_delta_fair(se->slice, se);
 		update_min_vruntime(cfs_rq);
@@ -9961,7 +9981,8 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 	 */
 	if (static_branch_unlikely(&sched_asym_cpucapacity)) {
 		unsigned long therm = thermal_load_avg(rq);
-		unsigned long inv_cap = capacity_orig > therm ? capacity_orig - therm : 0;
+		unsigned long inv_cap = max_t(unsigned long,
+					      capacity_orig > therm ? capacity_orig - therm : 0, 1);
 		struct perf_domain *pd;
 
 		rq->cpu_capacity_inverted = 0;
@@ -9978,21 +9999,10 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 			if (capacity_orig < pd_cap_orig)
 				continue;
 
-			/*
-			 * handle the case of multiple perf domains have the
-			 * same capacity_orig but one of them is under higher
-			 * thermal pressure. We record it as capacity
-			 * inversion.
-			 */
-			if (capacity_orig == pd_cap_orig) {
-				pd_therm = thermal_load_avg(cpu_rq(cpu));
-				pd_cap = pd_cap_orig > pd_therm ? pd_cap_orig - pd_therm : 0;
+			pd_therm = thermal_load_avg(cpu_rq(cpu));
+			pd_cap = pd_cap_orig > pd_therm ? pd_cap_orig - pd_therm : 0;
 
-				if (pd_cap > inv_cap) {
-					rq->cpu_capacity_inverted = inv_cap;
-					break;
-				}
-			} else if (pd_cap_orig > inv_cap) {
+			if (pd_cap > inv_cap) {
 				rq->cpu_capacity_inverted = inv_cap;
 				break;
 			}
@@ -12487,7 +12497,8 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	rq_unpin_lock(this_rq, rf);
 
 	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
-	    !READ_ONCE(this_rq->rd->overload)) {
+	    (!READ_ONCE(this_rq->rd->overload) &&
+	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized)))) {
 
 		rcu_read_lock();
 		sd = rcu_dereference_check_sched_domain(this_rq->sd);
@@ -12710,8 +12721,10 @@ prio_changed_fair(struct rq *rq, struct task_struct *p, int oldprio)
 	 * this runqueue and our priority is higher than the current's
 	 */
 	if (rq->curr == p) {
-		if (p->prio > oldprio)
+		if (p->prio > oldprio) {
+			clear_run_to_parity(&p->se);
 			resched_curr(rq);
+		}
 	} else
 		check_preempt_curr(rq, p, 0);
 }
@@ -13070,6 +13083,7 @@ void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
 	se->my_q = cfs_rq;
 	/* guarantee group entities always have weight */
 	update_load_set(&se->load, NICE_0_LOAD);
+	se->slice = sysctl_sched_min_granularity;
 	se->parent = parent;
 }
 

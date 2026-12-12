@@ -38,7 +38,7 @@ SCHED_FEAT(PLACE_DEADLINE_INITIAL, true)
  * tasks — exactly the workload where fewer context switches save power
  * without affecting UI latency.
  */
-SCHED_FEAT(RUN_TO_PARITY, true)
+SCHED_FEAT(RUN_TO_PARITY, false)
 
 /*
  * Prefer to schedule the task we woke last (assuming it failed

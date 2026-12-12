@@ -8052,31 +8052,12 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 		sched_online_group(tg, parent);
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
-	{
-		const char *name = (css->cgroup && css->cgroup->kn) ?
-					css->cgroup->kn->name : NULL;
-		bool is_top_app = name && !strcmp(name, "top-app");
-
-		/* Propagate the effective uclamp value for the new group */
-		mutex_lock(&uclamp_mutex);
-		rcu_read_lock();
-
-		if (is_top_app) {
-			/*
-			 * Foreground UI app: mark latency-sensitive so EAS targets the lowest
-			 * exit-latency idle CPU immediately without synthetic clamp floor inflating
-			 * idle utilization or delaying deep sleep.
-			 * Leave background/system-background uclamp.max to Android's own
-			 * task_profiles.json so lockscreen music/codec/Bluetooth threads are
-			 * never hard-throttled to 30% under WALT or other governors.
-			 */
-			tg->latency_sensitive = 1;
-		}
-
-		cpu_util_update_eff(css);
-		rcu_read_unlock();
-		mutex_unlock(&uclamp_mutex);
-	}
+	/* Propagate the effective uclamp value for the new group */
+	mutex_lock(&uclamp_mutex);
+	rcu_read_lock();
+	cpu_util_update_eff(css);
+	rcu_read_unlock();
+	mutex_unlock(&uclamp_mutex);
 #endif
 
 	trace_android_rvh_cpu_cgroup_online(css);
