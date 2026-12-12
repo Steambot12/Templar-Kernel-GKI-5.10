@@ -141,7 +141,7 @@ enum adios_batch_order {
 #define ADIOS_DL_TYPES  2
 #define ADIOS_BQ_PAGES  2
 
-static u32 default_dl_prio[ADIOS_DL_TYPES] = {-4, 0};
+static s32 default_dl_prio[ADIOS_DL_TYPES] = {8, 0};
 
 // Bit flags for the atomic state variable
 enum adios_state_flags {
@@ -916,16 +916,9 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 		return;
 	}
 
-	/* Tier-1: Barrier handling for REQ_OP_FLUSH.
-	 * Read requests do not alter storage state and are latency-critical for
-	 * interactive UI and real-time game asset streaming (weapon scope,
-	 * character models, audio, textures). Exempt non-flush read requests from
-	 * the barrier queue so they are dispatched immediately without waiting for
-	 * writeback flush drain, preventing frame freezes and stutter.
-	 */
+	/* Tier-1: Barrier handling for REQ_OP_FLUSH. */
 	rq_is_flush = (rq->cmd_flags & REQ_OP_MASK) == REQ_OP_FLUSH;
-	if ((eval_adios_state(ad, ADIOS_STATE_BP) || rq_is_flush) &&
-	    (optype != ADIOS_READ || rq_is_flush)) {
+	if (eval_adios_state(ad, ADIOS_STATE_BP) || rq_is_flush) {
 		scoped_guard(spinlock_irqsave, &ad->barrier_lock) {
 			if (rq_is_flush)
 				set_adios_state(ad, ADIOS_STATE_BP, 0, true);
@@ -1336,7 +1329,9 @@ static void adios_completed_request(struct request *rq, u64 now) {
 		return;
 	}
 
-	u64 lct = pc->last_completed_time ?: rq->io_start_time_ns;
+	u64 lct = pc->last_completed_time;
+	if (lct < rq->io_start_time_ns)
+		lct = rq->io_start_time_ns;
 	pc->last_completed_time = (ifr.count) ? now : 0;
 
 	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct)) {
@@ -1365,7 +1360,17 @@ static void adios_finish_request(struct request *rq) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 
 	if (rq->elv.priv[0]) {
-		mempool_free(get_rq_data(rq), ad->rq_data_pool);
+		struct adios_rq_data *rd = get_rq_data(rq);
+
+		if (rd->in_flight) {
+			union adios_in_flight_rqs ifr_to_sub = {
+				.count          = 1,
+				.total_pred_lat = min_t(u64, rd->pred_lat, (1ULL << 48) - 1),
+			};
+			rd->in_flight = false;
+			atomic64_sub(ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
+		}
+		mempool_free(rd, ad->rq_data_pool);
 		rq->elv.priv[0] = NULL;
 	}
 }
