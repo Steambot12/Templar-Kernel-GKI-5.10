@@ -117,7 +117,7 @@ static bool teo_cpu_is_utilized(int cpu, struct teo_cpu *cpu_data)
 	unsigned long cap = arch_scale_cpu_capacity(cpu);
 
 	(void)cpu_data;
-	return cap ? sched_cpu_util(cpu) > (cap >> 3) : false;
+	return cap ? sched_cpu_util(cpu) > (cap >> 1) : false;
 }
 
 unsigned long teo_cpu_get_util_threshold(int cpu)
@@ -444,15 +444,21 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	}
 
 	/*
-	 * If the CPU is utilized, avoid deep idle states to reduce latency.
+	 * If the CPU is heavily utilized (>50% capacity) on a short (<5ms)
+	 * sleep, avoid deep power-collapse states to reduce latency without
+	 * collapsing 2-state SoCs into WFI leakage for >=2ms gaps.
 	 */
-	if (idx > 0 && teo_cpu_is_utilized(dev->cpu, cpu_data) &&
+	if (idx > 0 && duration_ns < (5ULL * NSEC_PER_MSEC) &&
+	    teo_cpu_is_utilized(dev->cpu, cpu_data) &&
 	    (drv->states[idx].exit_latency_ns > 100000ULL ||
 	     (drv->states[idx].flags & CPUIDLE_FLAG_TIMER_STOP))) {
 		u64 span_ns = drv->states[idx].target_residency_ns >> 1;
+		int shallower = teo_find_shallower_state(drv, dev, idx, span_ns);
 
-		idx = teo_find_shallower_state(drv, dev, idx, span_ns);
-		duration_ns = span_ns;
+		if (shallower > 0 || duration_ns < (2ULL * NSEC_PER_MSEC)) {
+			idx = shallower;
+			duration_ns = span_ns;
+		}
 	}
 
 	/*
