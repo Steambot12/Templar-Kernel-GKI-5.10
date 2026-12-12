@@ -24,12 +24,8 @@
 #include <linux/blkdev.h>
 #include <linux/psi.h>
 #include <linux/uio.h>
-#include <linux/cpumask.h>
 #include <linux/sched/task.h>
-#include <linux/sched/topology.h>
 #include <trace/hooks/mm.h>
-
-extern struct kcompress_t kcompress_data[MAX_NUMNODES];
 
 static struct bio *get_swap_bio(gfp_t gfp_flags,
 				struct page *page, bio_end_io_t end_io)
@@ -196,49 +192,6 @@ bad_bmap:
 	goto out;
 }
 
-DEFINE_SPINLOCK(kcompress_fifo_lock);
-
-static bool swap_sched_async_compress(struct page *page)
-{
-	struct swap_info_struct *sis;
-	int node_id = numa_node_id();
-	unsigned long flags;
-	bool queued = false;
-
-	if (unlikely(!READ_ONCE(kcompress_data[node_id].kcompressd)))
-		return false;
-
-	if (!current_is_kswapd())
-		return false;
-
-	if (!PageAnon(page))
-		return false;
-
-	sis = page_swap_info(page);
-	if (data_race(sis->flags & SWP_SYNCHRONOUS_IO)) {
-		/*
-		 * Pin page across async swap-out so kcompressd cannot race
-		 * with concurrent page freeing after bdev_write_page() unlocks
-		 * the page before __swap_writepage() accounts vm events.
-		 */
-		get_page(page);
-		spin_lock_irqsave(&kcompress_fifo_lock, flags);
-		if (kcompress_data[node_id].kcompressd &&
-		    kfifo_avail(&kcompress_data[node_id].kcompress_fifo) >= sizeof(page) &&
-		    kfifo_in(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page)))
-			queued = true;
-		spin_unlock_irqrestore(&kcompress_fifo_lock, flags);
-
-		if (queued) {
-			wake_up_interruptible(&kcompress_data[node_id].kcompressd_wait);
-			return true;
-		}
-		put_page(page);
-	}
-
-	return false;
-}
-
 /*
  * We may have stale swap cache pages in memory: notice
  * them here and get rid of the unnecessary final write.
@@ -267,103 +220,9 @@ int swap_writepage(struct page *page, struct writeback_control *wbc)
 		end_page_writeback(page);
 		goto out;
 	}
-
-	/*
-	 * Compression within zswap and zram might block rmap, unmap
-	 * of both file and anon pages, try to do compression async
-	 * if possible
-	 */
-	if (swap_sched_async_compress(page))
-		return 0;
-
 	ret = __swap_writepage(page, wbc, end_swap_bio_write);
 out:
 	return ret;
-}
-
-static bool kcompressd_pin_efficiency(void)
-{
-	cpumask_t mask;
-	unsigned long min_cap = ULONG_MAX, max_cap = 0;
-	int cpu;
-
-	cpumask_clear(&mask);
-	for_each_online_cpu(cpu) {
-		unsigned long cap = arch_scale_cpu_capacity(cpu);
-
-		if (cap < min_cap)
-			min_cap = cap;
-		if (cap > max_cap)
-			max_cap = cap;
-	}
-	if (min_cap >= max_cap)
-		return false;
-
-	for_each_online_cpu(cpu) {
-		if (arch_scale_cpu_capacity(cpu) == min_cap)
-			cpumask_set_cpu(cpu, &mask);
-	}
-	if (cpumask_empty(&mask))
-		return false;
-
-	return set_cpus_allowed_ptr(current, &mask) == 0;
-}
-
-int kcompressd(void *p)
-{
-	pg_data_t *pgdat = (pg_data_t *)p;
-	int node_id = pgdat->node_id;
-	struct page *page;
-	unsigned int batch = 0;
-	unsigned int pin_tries = 0;
-	bool pinned = false;
-	struct writeback_control wbc = {
-		.sync_mode = WB_SYNC_NONE,
-		.nr_to_write = SWAP_CLUSTER_MAX,
-		.range_start = 0,
-		.range_end = LLONG_MAX,
-		.for_reclaim = 1,
-	};
-
-	/*
-	 * Tell the memory management that we're a "memory allocator",
-	 * and that if we need more memory we should get access to it
-	 * regardless (see "__alloc_pages()"). "kswapd" should
-	 * never get caught in the normal page freeing logic.
-	 *
-	 * (Kswapd normally doesn't need memory anyway, but sometimes
-	 * you need a small amount of memory in order to be able to
-	 * page out something else, and this flag essentially protects
-	 * us from recursively trying to free more memory as we're
-	 * trying to free the first piece of memory in the first place).
-	 */
-	current->flags |= PF_MEMALLOC | PF_KSWAPD;
-	set_user_nice(current, 5);
-
-	while (!kthread_should_stop() ||
-	       !kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo)) {
-		wait_event_interruptible(kcompress_data[node_id].kcompressd_wait,
-				!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo) ||
-				kthread_should_stop());
-
-		if (unlikely(!pinned && pin_tries < 8)) {
-			pinned = kcompressd_pin_efficiency();
-			pin_tries++;
-		}
-
-		batch = 0;
-		while (kfifo_out(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
-			__swap_writepage(page, &wbc, end_swap_bio_write);
-			put_page(page);
-			if (++batch >= SWAP_CLUSTER_MAX) {
-				batch = 0;
-				cond_resched();
-			}
-		}
-	}
-	current->flags &= ~(PF_MEMALLOC | PF_KSWAPD);
-
-	return 0;
 }
 
 static inline void count_swpout_vm_event(struct page *page)

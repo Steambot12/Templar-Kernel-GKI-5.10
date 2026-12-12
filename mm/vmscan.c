@@ -198,9 +198,6 @@ u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
  */
 int vm_swappiness = 60;
 
-struct kcompress_t kcompress_data[MAX_NUMNODES];
-extern spinlock_t kcompress_fifo_lock;
-
 #define DEF_KSWAPD_THREADS_PER_NODE 1
 static int kswapd_threads = DEF_KSWAPD_THREADS_PER_NODE;
 static int __init kswapd_per_node_setup(char *str)
@@ -4419,38 +4416,7 @@ int kswapd_run(int nid)
 		pr_err("Failed to start kswapd on node %d\n", nid);
 		ret = PTR_ERR(pgdat->kswapd);
 		pgdat->kswapd = NULL;
-		return ret;
 	}
-
-	ret = kfifo_alloc(&kcompress_data[nid].kcompress_fifo,
-			KCOMPRESS_FIFO_SIZE * sizeof(struct page *),
-			GFP_KERNEL);
-	if (ret) {
-		pr_err("%s: fail to kfifo_alloc\n", __func__);
-		kthread_stop(pgdat->kswapd);
-		pgdat->kswapd = NULL;
-		return ret;
-	}
-
-	{
-		struct task_struct *kc;
-
-		kc = kthread_create_on_node(kcompressd, pgdat, nid,
-				"kcompressd%d", nid);
-		if (IS_ERR(kc)) {
-			pr_err("Failed to start kcompressd on node %d, ret=%ld\n",
-					nid, PTR_ERR(kc));
-			kfifo_free(&kcompress_data[nid].kcompress_fifo);
-		} else {
-			unsigned long flags;
-
-			spin_lock_irqsave(&kcompress_fifo_lock, flags);
-			kcompress_data[nid].kcompressd = kc;
-			spin_unlock_irqrestore(&kcompress_fifo_lock, flags);
-			wake_up_process(kc);
-		}
-	}
-
 	return ret;
 }
 
@@ -4462,8 +4428,6 @@ void kswapd_stop(int nid)
 {
 	pg_data_t *pgdat = NODE_DATA(nid);
 	struct task_struct *kswapd = pgdat->kswapd;
-	struct task_struct *kc;
-	unsigned long flags;
 
 	if (kswapd_threads > 1) {
 		kswapd_per_node_stop(nid);
@@ -4473,16 +4437,6 @@ void kswapd_stop(int nid)
 	if (kswapd) {
 		kthread_stop(kswapd);
 		pgdat->kswapd = NULL;
-	}
-
-	spin_lock_irqsave(&kcompress_fifo_lock, flags);
-	kc = kcompress_data[nid].kcompressd;
-	kcompress_data[nid].kcompressd = NULL;
-	spin_unlock_irqrestore(&kcompress_fifo_lock, flags);
-
-	if (kc) {
-		kthread_stop(kc);
-		kfifo_free(&kcompress_data[nid].kcompress_fifo);
 	}
 }
 
