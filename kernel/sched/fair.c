@@ -8768,7 +8768,8 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 		return;
 
 	if (entity_eligible(cfs_rq_of(pse), pse) &&
-	    (s64)(se->deadline - pse->deadline) > 0) {
+	    (s64)(se->deadline - pse->deadline) >
+	    (s64)calc_delta_fair(sysctl_sched_wakeup_granularity, pse)) {
 		if (!next_buddy_marked)
 			set_next_buddy(pse);
 		goto preempt;
@@ -8778,10 +8779,10 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 
 preempt:
 	/*
-	 * Break RUN_TO_PARITY protection on curr's entity chain so
+	 * Break RUN_TO_PARITY protection on curr's full entity chain so
 	 * __pick_eevdf() honors this wakeup preemption on __schedule().
 	 */
-	clear_run_to_parity(se);
+	clear_run_to_parity(&curr->se);
 	resched_curr(rq);
 	/*
 	 * Only set the backward buddy when the current task is still
