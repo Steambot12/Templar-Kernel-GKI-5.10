@@ -122,12 +122,12 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (UI thread, RenderThread, hwuiTask); also passed to the
  * android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 2000000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 2000000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 1000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
 
-int sched_thermal_decay_shift;
+int sched_thermal_decay_shift = 2;
 static int __init setup_sched_thermal_decay_shift(char *str)
 {
 	int _shift = 0;
@@ -8038,28 +8038,9 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 {
 	struct cpumask *pd_mask = perf_domain_span(pd);
 	unsigned long cpu_cap = arch_scale_cpu_capacity(cpumask_first(pd_mask));
-	unsigned long allowed_cap = cpu_cap;
 	unsigned long max_util = 0, sum_util = 0;
 	unsigned long energy = 0;
 	int cpu;
-
-	/*
-	 * BACKPORT (v5.13 "sched/fair: Take thermal pressure into account
-	 * while estimating energy"): clamp the per-CPU utilization fed to the
-	 * energy model by the allowed CPU capacity, i.e. base capacity minus
-	 * arch_scale_thermal_pressure().  Without this, when the SoC is hot
-	 * and the effective frequency is capped, EAS overestimates the
-	 * frequency a cluster can actually run, mis-predicts energy, and
-	 * keeps placing tasks where the governor cannot serve them --
-	 * over-utilization and extra DVFS churn.  Under zero pressure
-	 * allowed_cap == cpu_cap so the expression is a no-op and cold
-	 * behavior is unchanged.
-	 */
-	{
-		unsigned long press = arch_scale_thermal_pressure(cpumask_first(pd_mask));
-
-		allowed_cap = (press < cpu_cap) ? (cpu_cap - press) : 1;
-	}
 
 	/*
 	 * The capacity state of CPUs of the current rd can be driven by CPUs
@@ -8075,15 +8056,13 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 		struct task_struct *tsk = cpu == dst_cpu ? p : NULL;
 
 		/*
-		 * Busy time computation: clamp the (eventually clamped)
-		 * cpu_capacity by the allowed capacity so the EM power
-		 * estimate reflects the frequency the cluster can actually
-		 * reach under thermal pressure.
+		 * Busy time computation: utilization clamping is not
+		 * required since the ratio (sum_util / cpu_capacity)
+		 * is already enough to scale the EM reported power
+		 * consumption at the (eventually clamped) cpu_capacity.
 		 */
-		cpu_util = schedutil_cpu_util(cpu, util_cfs, cpu_cap,
-					      ENERGY_UTIL, NULL);
-
-		sum_util += min(cpu_util, allowed_cap);
+		sum_util += schedutil_cpu_util(cpu, util_cfs, cpu_cap,
+					       ENERGY_UTIL, NULL);
 
 		/*
 		 * Performance domain frequency: utilization clamping
@@ -8094,7 +8073,7 @@ compute_energy(struct task_struct *p, int dst_cpu, struct perf_domain *pd)
 		 */
 		cpu_util = schedutil_cpu_util(cpu, util_cfs, cpu_cap,
 					      FREQUENCY_UTIL, tsk);
-		max_util = max(max_util, min(cpu_util, allowed_cap));
+		max_util = max(max_util, cpu_util);
 	}
 
 	trace_android_vh_em_cpu_energy(pd->em_pd, max_util, sum_util, &energy);
@@ -8745,6 +8724,12 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 * do_preempt_short/protect_slice, which depends on DELAY_DEQUEUE
 	 * infrastructure this 5.10 backport does not carry.
 	 */
+	if (!entity_is_task(se) &&
+	    (uclamp_boosted(curr) || uclamp_latency_sensitive(curr)) &&
+	    !uclamp_boosted(p) && !uclamp_latency_sensitive(p) &&
+	    p->prio >= curr->prio)
+		return;
+
 	if (entity_eligible(cfs_rq_of(pse), pse) &&
 	    (s64)(se->deadline - pse->deadline) >
 	    (s64)calc_delta_fair(sysctl_sched_wakeup_granularity, pse)) {
@@ -10002,7 +9987,7 @@ static void update_cpu_capacity(struct sched_domain *sd, int cpu)
 			pd_therm = thermal_load_avg(cpu_rq(cpu));
 			pd_cap = pd_cap_orig > pd_therm ? pd_cap_orig - pd_therm : 0;
 
-			if (pd_cap > inv_cap) {
+			if (pd_cap > inv_cap + (capacity_orig >> 4)) {
 				rq->cpu_capacity_inverted = inv_cap;
 				break;
 			}
