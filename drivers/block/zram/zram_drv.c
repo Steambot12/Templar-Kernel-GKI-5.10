@@ -1163,119 +1163,143 @@ out:
  * zsmalloc (zs_lookup_class_index) is ever backported.
  */
 static int zram_recompress(struct zram *zram, u32 index, struct page *page,
+			   void *comp_buf, void *best_buf, bool idle_only,
 			   u32 threshold, u32 prio_max)
 {
-	unsigned long handle_old, handle_new;
+	unsigned long handle_old, handle_new, alloced_pages;
 	unsigned int comp_len_old, comp_len_new, best_len;
 	struct zcomp_strm *zstrm;
 	u32 prio, cur_prio, best_prio = 0;
+	bool tried_any = false;
 	void *src, *dst;
 	int ret;
 
-	handle_old = zram_get_handle(zram, index);
-	if (!handle_old)
+	zram_slot_lock(zram, index);
+	if (!zram_allocated(zram, index)) {
+		zram_slot_unlock(zram, index);
 		return 0;
-	if (zram_test_flag(zram, index, ZRAM_SAME) ||
+	}
+	if (idle_only && !zram_test_flag(zram, index, ZRAM_IDLE)) {
+		zram_slot_unlock(zram, index);
+		return 0;
+	}
+
+	handle_old = zram_get_handle(zram, index);
+	if (!handle_old ||
+	    zram_test_flag(zram, index, ZRAM_SAME) ||
 	    zram_test_flag(zram, index, ZRAM_WB) ||
 	    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
 	    zram_test_flag(zram, index, ZRAM_HUGE) ||
-	    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
+	    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE)) {
+		zram_slot_unlock(zram, index);
 		return 0;
+	}
 
 	comp_len_old = zram_get_obj_size(zram, index);
-	if (comp_len_old >= huge_class_size)
+	if (comp_len_old >= huge_class_size || comp_len_old > PAGE_SIZE) {
+		zram_slot_unlock(zram, index);
 		return 0;
+	}
+
+	if (threshold && comp_len_old < threshold) {
+		zram_slot_unlock(zram, index);
+		return 0;
+	}
 
 	cur_prio = zram_get_priority(zram, index);
-	if (cur_prio + 1 > prio_max)
+	if (cur_prio + 1 > prio_max) {
+		zram_slot_unlock(zram, index);
 		return 0;
+	}
 
-	/* Decompress the current object into the scratch page. */
-	zstrm = zcomp_stream_get(zram->comps[cur_prio]);
 	src = zs_map_object(zram->mem_pool, handle_old, ZS_MM_RO);
-	dst = kmap_atomic(page);
-	ret = zcomp_decompress(zstrm, src, comp_len_old, dst);
-	kunmap_atomic(dst);
+	memcpy(comp_buf, src, comp_len_old);
 	zs_unmap_object(zram->mem_pool, handle_old);
+	zram_slot_unlock(zram, index);
+
+	/* Decompress outside slot lock so page faults do not spin */
+	zstrm = zcomp_stream_get(zram->comps[cur_prio]);
+	dst = kmap_atomic(page);
+	ret = zcomp_decompress(zstrm, comp_buf, comp_len_old, dst);
+	kunmap_atomic(dst);
 	zcomp_stream_put(zram->comps[cur_prio]);
 	if (ret)
 		return ret;
 
-	/* Find the highest-priority algorithm that shrinks it further. */
+	/* Find the secondary algorithm that shrinks it further and save output */
 	best_len = comp_len_old;
-	{
-		bool tried_any = false;
+	for (prio = cur_prio + 1; prio <= prio_max; prio++) {
+		if (!zram->comps[prio])
+			continue;
+		tried_any = true;
 
-		for (prio = cur_prio + 1; prio <= prio_max; prio++) {
-			if (!zram->comps[prio])
-				continue;
-			tried_any = true;
-
-			zstrm = zcomp_stream_get(zram->comps[prio]);
-			src = kmap_atomic(page);
-			ret = zcomp_compress(zstrm, src, &comp_len_new);
-			kunmap_atomic(src);
-			zcomp_stream_put(zram->comps[prio]);
-			if (ret)
-				continue;
-
-			if (comp_len_new < best_len && comp_len_new < huge_class_size) {
-				best_len = comp_len_new;
-				best_prio = prio;
-			}
+		zstrm = zcomp_stream_get(zram->comps[prio]);
+		src = kmap_atomic(page);
+		ret = zcomp_compress(zstrm, src, &comp_len_new);
+		kunmap_atomic(src);
+		if (!ret && comp_len_new < best_len &&
+		    comp_len_new < huge_class_size && comp_len_new <= PAGE_SIZE) {
+			memcpy(best_buf, zstrm->buffer, comp_len_new);
+			best_len = comp_len_new;
+			best_prio = prio;
 		}
+		zcomp_stream_put(zram->comps[prio]);
+		cond_resched();
+	}
 
-		if (!best_prio) {
-			/* Only mark incompressible if at least one secondary ran. */
+	if (!best_prio) {
+		zram_slot_lock(zram, index);
+		if (zram_allocated(zram, index) &&
+		    zram_get_handle(zram, index) == handle_old &&
+		    zram_get_priority(zram, index) == cur_prio &&
+		    !zram_test_flag(zram, index,
+				    ZRAM_WB | ZRAM_UNDER_WB | ZRAM_SAME)) {
 			if (tried_any)
 				zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
-			return 0;
+			zram_clear_flag(zram, index, ZRAM_IDLE);
 		}
-	}
-	if (threshold && best_len > threshold)
-		return 0;
-
-	/* Re-run the winning algorithm and store the smaller object. */
-	zstrm = zcomp_stream_get(zram->comps[best_prio]);
-	src = kmap_atomic(page);
-	ret = zcomp_compress(zstrm, src, &comp_len_new);
-	kunmap_atomic(src);
-	if (ret || comp_len_new > best_len) {
-		zcomp_stream_put(zram->comps[best_prio]);
+		zram_slot_unlock(zram, index);
 		return 0;
 	}
 
-	handle_new = zs_malloc(zram->mem_pool, comp_len_new,
+	handle_new = zs_malloc(zram->mem_pool, best_len,
 			__GFP_KSWAPD_RECLAIM | __GFP_NOWARN |
 			__GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
-	if (!handle_new) {
-		zcomp_stream_put(zram->comps[best_prio]);
+	if (!handle_new)
 		return 0;
-	}
 
-	{
-		unsigned long alloced_pages = zs_get_total_pages(zram->mem_pool);
-
-		update_used_max(zram, alloced_pages);
-		if (zram->limit_pages && alloced_pages > zram->limit_pages) {
-			zs_free(zram->mem_pool, handle_new);
-			zcomp_stream_put(zram->comps[best_prio]);
-			return -ENOMEM;
-		}
+	alloced_pages = zs_get_total_pages(zram->mem_pool);
+	update_used_max(zram, alloced_pages);
+	if (zram->limit_pages && alloced_pages > zram->limit_pages) {
+		zs_free(zram->mem_pool, handle_new);
+		return -ENOMEM;
 	}
 
 	dst = zs_map_object(zram->mem_pool, handle_new, ZS_MM_WO);
-	memcpy(dst, zstrm->buffer, comp_len_new);
+	memcpy(dst, best_buf, best_len);
 	zs_unmap_object(zram->mem_pool, handle_new);
-	zcomp_stream_put(zram->comps[best_prio]);
 
-	zs_free(zram->mem_pool, handle_old);
+	zram_slot_lock(zram, index);
+	if (!zram_allocated(zram, index) ||
+	    zram_get_handle(zram, index) != handle_old ||
+	    zram_get_obj_size(zram, index) != comp_len_old ||
+	    zram_get_priority(zram, index) != cur_prio ||
+	    zram_test_flag(zram, index,
+			   ZRAM_WB | ZRAM_UNDER_WB | ZRAM_SAME)) {
+		zram_slot_unlock(zram, index);
+		zs_free(zram->mem_pool, handle_new);
+		return 0;
+	}
+
 	atomic64_sub(comp_len_old, &zram->stats.compr_data_size);
 	zram_set_handle(zram, index, handle_new);
-	zram_set_obj_size(zram, index, comp_len_new);
+	zram_set_obj_size(zram, index, best_len);
 	zram_set_priority(zram, index, best_prio);
-	atomic64_add(comp_len_new, &zram->stats.compr_data_size);
+	zram_clear_flag(zram, index, ZRAM_IDLE);
+	atomic64_add(best_len, &zram->stats.compr_data_size);
+	zram_slot_unlock(zram, index);
 
+	zs_free(zram->mem_pool, handle_old);
 	return 0;
 }
 
@@ -1287,6 +1311,7 @@ static ssize_t recompress_store(struct device *dev,
 	unsigned long nr_pages, index;
 	bool idle_only = true;
 	struct page *page;
+	void *comp_buf, *best_buf;
 	char *buffer, *args, *param, *val;
 	int ret = len;
 
@@ -1314,7 +1339,13 @@ static ssize_t recompress_store(struct device *dev,
 	}
 
 	page = alloc_page(GFP_KERNEL);
-	if (!page) {
+	comp_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	best_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!page || !comp_buf || !best_buf) {
+		kfree(best_buf);
+		kfree(comp_buf);
+		if (page)
+			__free_page(page);
 		ret = -ENOMEM;
 		goto out;
 	}
@@ -1322,6 +1353,8 @@ static ssize_t recompress_store(struct device *dev,
 	down_read(&zram->init_lock);
 	if (!init_done(zram)) {
 		up_read(&zram->init_lock);
+		kfree(best_buf);
+		kfree(comp_buf);
 		__free_page(page);
 		ret = -EINVAL;
 		goto out;
@@ -1329,18 +1362,20 @@ static ssize_t recompress_store(struct device *dev,
 
 	nr_pages = zram->disksize >> PAGE_SHIFT;
 	for (index = 0; index < nr_pages; index++) {
-		zram_slot_lock(zram, index);
-		if (!zram_allocated(zram, index))
-			goto next;
-		if (idle_only && !zram_test_flag(zram, index, ZRAM_IDLE))
-			goto next;
-		zram_recompress(zram, index, page, threshold, prio_max);
-next:
-		zram_slot_unlock(zram, index);
+		int err;
+
+		err = zram_recompress(zram, index, page, comp_buf, best_buf,
+				      idle_only, threshold, prio_max);
+		if (err == -ENOMEM) {
+			ret = -ENOMEM;
+			break;
+		}
 		cond_resched();
 	}
 
 	up_read(&zram->init_lock);
+	kfree(best_buf);
+	kfree(comp_buf);
 	__free_page(page);
 out:
 	kfree(buffer);

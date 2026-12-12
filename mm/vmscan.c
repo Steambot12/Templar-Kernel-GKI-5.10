@@ -2602,7 +2602,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	 * also drop the below_min gates for this pass so shrink_page_list()
 	 * does not bounce all isolated pages back to keep_locked.
 	 */
-	if (sc->clean_below_min || sc->anon_below_min) {
+	if (sc->clean_below_min || sc->clean_below_low || sc->anon_below_min) {
 		bool all_zero = true;
 
 		for_each_evictable_lru(lru) {
@@ -2627,6 +2627,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 					nr[lru] = max(1UL, size >> sc->priority);
 			}
 			sc->clean_below_min = 0;
+			sc->clean_below_low = 0;
 			if (can_swap)
 				sc->anon_below_min = 0;
 		}
@@ -2818,7 +2819,9 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 	unsigned long clean_low_pages = 0;
 	unsigned long clean_min_pages = 0;
 	u8 anon_ratio, clean_low_ratio, clean_min_ratio;
+#ifdef CONFIG_NUMA
 	struct sysinfo i;
+#endif
 
 	if (!READ_ONCE(sysctl_workingset_protection)) {
 		sc->anon_below_min = 0;
@@ -2834,10 +2837,10 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 	if (likely(anon_ratio || clean_low_ratio || clean_min_ratio)) {
 #ifdef CONFIG_NUMA
 		si_meminfo_node(&i, pgdat->node_id);
-#else
-		si_meminfo(&i);
-#endif
 		node_mem_total = i.totalram;
+#else
+		node_mem_total = totalram_pages();
+#endif
 		anon_min_pages = node_mem_total * anon_ratio / 100;
 		clean_low_pages = node_mem_total * clean_low_ratio / 100;
 		clean_min_pages = node_mem_total * clean_min_ratio / 100;
