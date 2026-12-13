@@ -374,8 +374,10 @@ int fuse_flush_initialize(struct fuse_bpf_args *fa, struct fuse_flush_in *ffi,
 int fuse_flush_backing(struct fuse_bpf_args *fa, struct file *file, fl_owner_t id)
 {
 	struct fuse_file *fuse_file = file->private_data;
-	struct file *backing_file = fuse_file->backing_file;
+	struct file *backing_file = fuse_file ? fuse_file->backing_file : NULL;
 
+	if (!backing_file)
+		return -EBADF;
 	if (backing_file->f_op->flush)
 		return backing_file->f_op->flush(backing_file, id);
 	return 0;
@@ -416,7 +418,7 @@ int fuse_lseek_backing(struct fuse_bpf_args *fa, struct file *file, loff_t offse
 	const struct fuse_lseek_in *fli = fa->in_args[0].value;
 	struct fuse_lseek_out *flo = fa->out_args[0].value;
 	struct fuse_file *fuse_file = file->private_data;
-	struct file *backing_file = fuse_file->backing_file;
+	struct file *backing_file = fuse_file ? fuse_file->backing_file : NULL;
 	loff_t ret;
 
 	if (offset == 0) {
@@ -430,6 +432,9 @@ int fuse_lseek_backing(struct fuse_bpf_args *fa, struct file *file, loff_t offse
 			return 0;
 		}
 	}
+
+	if (!backing_file)
+		return -EBADF;
 
 	inode_lock(file->f_inode);
 	backing_file->f_pos = file->f_pos;
@@ -979,6 +984,8 @@ int fuse_file_write_iter_backing(struct fuse_bpf_args *fa,
 
 	if (!iov_iter_count(from))
 		return 0;
+	if (!ff || !ff->backing_file)
+		return -EBADF;
 
 	/* TODO This just plain ignores any change to fuse_write_in */
 	/* TODO uint32_t seems smaller than ssize_t.... right? */
@@ -1126,6 +1133,9 @@ int fuse_file_fallocate_backing(struct fuse_bpf_args *fa,
 	const struct fuse_fallocate_in *ffi = fa->in_args[0].value;
 	struct fuse_file *ff = file->private_data;
 
+	if (!ff || !ff->backing_file)
+		return -EBADF;
+
 	return vfs_fallocate(ff->backing_file, ffi->mode, ffi->offset,
 			     ffi->length);
 }
@@ -1170,26 +1180,41 @@ int fuse_lookup_backing(struct fuse_bpf_args *fa, struct inode *dir,
 			  struct dentry *entry, unsigned int flags)
 {
 	struct fuse_dentry *fuse_entry = get_fuse_dentry(entry);
-	struct fuse_dentry *dir_fuse_entry = get_fuse_dentry(entry->d_parent);
-	struct dentry *dir_backing_entry = dir_fuse_entry->backing_path.dentry;
-	struct inode *dir_backing_inode = dir_backing_entry->d_inode;
+	struct path dir_backing_path;
+	struct dentry *dir_backing_entry;
+	struct inode *dir_backing_inode;
 	struct dentry *backing_entry;
 	struct fuse_entry_out *feo = (void *)fa->out_args[0].value;
 	struct kstat stat;
 	int err;
+
+	if (!fuse_entry)
+		return -ENOENT;
+
+	get_fuse_backing_path(entry->d_parent, &dir_backing_path);
+	dir_backing_entry = dir_backing_path.dentry;
+	if (!dir_backing_entry || !dir_backing_entry->d_inode) {
+		path_put(&dir_backing_path);
+		return -ENOENT;
+	}
+	dir_backing_inode = dir_backing_entry->d_inode;
 
 	inode_lock_nested(dir_backing_inode, I_MUTEX_PARENT);
 	backing_entry = lookup_one_len(entry->d_name.name, dir_backing_entry,
 					strlen(entry->d_name.name));
 	inode_unlock(dir_backing_inode);
 
-	if (IS_ERR(backing_entry))
+	if (IS_ERR(backing_entry)) {
+		path_put(&dir_backing_path);
 		return PTR_ERR(backing_entry);
+	}
 
+	path_put_init(&fuse_entry->backing_path);
 	fuse_entry->backing_path = (struct path) {
 		.dentry = backing_entry,
-		.mnt = mntget(dir_fuse_entry->backing_path.mnt),
+		.mnt = mntget(dir_backing_path.mnt),
 	};
+	path_put(&dir_backing_path);
 
 	if (d_is_negative(backing_entry)) {
 		fa->error_in = -ENOENT;
@@ -1206,7 +1231,7 @@ int fuse_lookup_backing(struct fuse_bpf_args *fa, struct inode *dir,
 		goto err_out;
 
 	fuse_stat_to_attr(get_fuse_conn(dir),
-			  backing_entry->d_inode, &stat, &feo->attr);
+			  d_inode(fuse_entry->backing_path.dentry), &stat, &feo->attr);
 	return 0;
 
 err_out:
@@ -1375,19 +1400,33 @@ out:
 
 int fuse_revalidate_backing(struct dentry *entry, unsigned int flags)
 {
-	struct fuse_dentry *fuse_dentry = get_fuse_dentry(entry);
-	struct dentry *backing_entry = fuse_dentry->backing_path.dentry;
+	struct path backing_path;
+	struct dentry *backing_entry;
+	int ret = 1;
+
+	if (flags & LOOKUP_RCU)
+		return -ECHILD;
+
+	get_fuse_backing_path(entry, &backing_path);
+	backing_entry = backing_path.dentry;
+	if (!backing_entry) {
+		path_put(&backing_path);
+		return 0;
+	}
 
 	spin_lock(&backing_entry->d_lock);
 	if (d_unhashed(backing_entry)) {
 		spin_unlock(&backing_entry->d_lock);
-			return 0;
+		path_put(&backing_path);
+		return 0;
 	}
 	spin_unlock(&backing_entry->d_lock);
 
 	if (unlikely(backing_entry->d_flags & DCACHE_OP_REVALIDATE))
-		return backing_entry->d_op->d_revalidate(backing_entry, flags);
-	return 1;
+		ret = backing_entry->d_op->d_revalidate(backing_entry, flags);
+
+	path_put(&backing_path);
+	return ret;
 }
 
 int fuse_canonical_path_initialize(struct fuse_bpf_args *fa,
@@ -1994,22 +2033,29 @@ int fuse_getattr_backing(struct fuse_bpf_args *fa,
 		const struct dentry *entry, struct kstat *stat,
 			u32 request_mask, unsigned int flags)
 {
-	struct path *backing_path =
-		&get_fuse_dentry(entry)->backing_path;
-	struct inode *backing_inode = backing_path->dentry->d_inode;
+	struct path backing_path;
+	struct inode *backing_inode;
 	struct fuse_attr_out *fao = fa->out_args[0].value;
 	struct kstat tmp;
 	int err;
 
+	get_fuse_backing_path(entry, &backing_path);
+	if (!backing_path.dentry || !d_inode(backing_path.dentry)) {
+		path_put(&backing_path);
+		return -ENOENT;
+	}
+	backing_inode = d_inode(backing_path.dentry);
+
 	if (!stat)
 		stat = &tmp;
 
-	err = vfs_getattr(backing_path, stat, request_mask, flags);
+	err = vfs_getattr(&backing_path, stat, request_mask, flags);
 
 	if (!err)
 		fuse_stat_to_attr(get_fuse_conn(entry->d_inode),
 				  backing_inode, stat, &fao->attr);
 
+	path_put(&backing_path);
 	return err;
 }
 
@@ -2096,24 +2142,31 @@ int fuse_setattr_backing(struct fuse_bpf_args *fa,
 	struct fuse_conn *fc = get_fuse_conn(dentry->d_inode);
 	const struct fuse_setattr_in *fsi = fa->in_args[0].value;
 	struct iattr new_attr = {0};
-	struct path *backing_path = &get_fuse_dentry(dentry)->backing_path;
+	struct path backing_path;
 	int res;
 
+	get_fuse_backing_path(dentry, &backing_path);
+	if (!backing_path.dentry || !backing_path.mnt || !d_inode(backing_path.dentry)) {
+		path_put(&backing_path);
+		return -ENOENT;
+	}
+
+	res = mnt_want_write(backing_path.mnt);
+	if (res) {
+		path_put(&backing_path);
+		return res;
+	}
+
 	fattr_to_iattr(fc, fsi, &new_attr);
-	/* TODO: Some info doesn't get saved by the attr->fattr->attr transition
-	 * When we actually allow the bpf to change these, we may have to consider
-	 * the extra flags more, or pass more info into the bpf. Until then we can
-	 * keep everything except for ATTR_FILE, since we'd need a file on the
-	 * lower fs. For what it's worth, neither f2fs nor ext4 make use of that
-	 * even if it is present.
-	 */
 	new_attr.ia_valid = attr->ia_valid & ~ATTR_FILE;
-	inode_lock(d_inode(backing_path->dentry));
-	res = notify_change(backing_path->dentry, &new_attr, NULL);
-	inode_unlock(d_inode(backing_path->dentry));
+	inode_lock(d_inode(backing_path.dentry));
+	res = notify_change(backing_path.dentry, &new_attr, NULL);
+	inode_unlock(d_inode(backing_path.dentry));
+	mnt_drop_write(backing_path.mnt);
 
 	if (res == 0 && (new_attr.ia_valid & ATTR_SIZE))
 		i_size_write(dentry->d_inode, new_attr.ia_size);
+	path_put(&backing_path);
 	return res;
 }
 
@@ -2330,7 +2383,7 @@ int fuse_readdir_initialize(struct fuse_bpf_args *fa, struct fuse_read_io *frio,
 			    bool *force_again, bool *allow_force, bool is_continued)
 {
 	struct fuse_file *ff = file->private_data;
-	u8 *page = (u8 *)__get_free_page(GFP_KERNEL);
+	u8 *page = (u8 *)get_zeroed_page(GFP_KERNEL);
 
 	if (!page)
 		return -ENOMEM;
