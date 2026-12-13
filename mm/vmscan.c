@@ -2585,6 +2585,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	unsigned long nr_to_reclaim = sc->nr_to_reclaim;
 	bool proportional_reclaim;
 	bool saved_clean_min = sc->clean_below_min;
+	bool saved_clean_low = sc->clean_below_low;
 	bool saved_anon_min = sc->anon_below_min;
 	struct blk_plug plug;
 
@@ -2722,6 +2723,7 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	}
 	blk_finish_plug(&plug);
 	sc->clean_below_min = saved_clean_min;
+	sc->clean_below_low = saved_clean_low;
 	sc->anon_below_min = saved_anon_min;
 	sc->nr_reclaimed += nr_reclaimed;
 
@@ -2834,7 +2836,7 @@ static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control 
 	clean_low_ratio = READ_ONCE(sysctl_clean_low_ratio);
 	clean_min_ratio = READ_ONCE(sysctl_clean_min_ratio);
 
-	if (likely(anon_ratio || clean_low_ratio || clean_min_ratio)) {
+	if (anon_ratio || clean_low_ratio || clean_min_ratio) {
 #ifdef CONFIG_NUMA
 		si_meminfo_node(&i, pgdat->node_id);
 		node_mem_total = i.totalram;
