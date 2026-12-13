@@ -22,10 +22,11 @@
 #include <uapi/linux/ntsync.h>
 
 #ifndef lockdep_assert
-#define lockdep_assert(cond)        do { (void)(cond); } while (0)
+#ifdef CONFIG_LOCKDEP
+#define lockdep_assert(cond)        do { WARN_ON(debug_locks && !(cond)); } while (0)
+#else
+#define lockdep_assert(cond)        do { } while (0)
 #endif
-#ifndef lockdep_is_held
-#define lockdep_is_held(lock)       1
 #endif
 #ifndef LOCK_STATE_NOT_HELD
 #define LOCK_STATE_NOT_HELD         0
@@ -903,7 +904,8 @@ static void put_obj(struct ntsync_obj *obj)
 
 static int ntsync_schedule(const struct ntsync_q *q, const struct ntsync_wait_args *args)
 {
-	ktime_t timeout = ns_to_ktime(args->timeout);
+	ktime_t timeout = (args->timeout > (u64)KTIME_MAX) ?
+			  KTIME_MAX : ns_to_ktime(args->timeout);
 	clockid_t clock = CLOCK_MONOTONIC;
 	ktime_t *timeout_ptr;
 	int ret = 0;
@@ -1187,11 +1189,12 @@ static int ntsync_wait_all(struct ntsync_device *dev, void __user *argp)
 		list_del(&entry->node);
 
 		atomic_dec(&obj->all_hint);
-
-		put_obj(obj);
 	}
 
 	mutex_unlock(&dev->wait_all_lock);
+
+	for (i = 0; i < args.count; i++)
+		put_obj(q->entries[i].obj);
 
 	if (args.alert) {
 		struct ntsync_q_entry *entry = &q->entries[args.count];
