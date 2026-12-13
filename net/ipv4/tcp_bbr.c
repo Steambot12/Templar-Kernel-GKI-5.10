@@ -169,6 +169,8 @@ struct bbr {
 		initialized:1;	       /* has bbr_init() been called? */
 	u32	alpha_last_delivered;	 /* tp->delivered    at alpha update */
 	u32	alpha_last_delivered_ce; /* tp->delivered_ce at alpha update */
+	u32	last_round_delivered;	 /* delivered in last ECN alpha round */
+	u32	last_round_delivered_ce; /* delivered_ce in last ECN alpha round */
 
 	u8	unused_4;		/* to preserve alignment */
 	/* PLB state removed: PLB is a 6.x mainline feature not available on 5.10 */
@@ -1141,18 +1143,13 @@ static int bbr_update_ecn_alpha(struct sock *sk)
 	alpha += (gain * ce_ratio) >> BBR_SCALE;
 	bbr->ecn_alpha = min_t(u32, alpha, BBR_UNIT);
 
+	bbr->last_round_delivered = (u32)delivered;
+	bbr->last_round_delivered_ce = (u32)delivered_ce;
 	bbr->alpha_last_delivered = tp->delivered;
 	bbr->alpha_last_delivered_ce = tp->delivered_ce;
 
 	bbr_check_ecn_too_high_in_startup(sk, ce_ratio);
 	return (int)ce_ratio;
-}
-
-/* PLB stripped on 5.10: this stub is intentionally empty so v3's call sites
- * remain in place but do nothing. PLB is a 6.x mainline feature.
- */
-static void bbr_plb(struct sock *sk, const struct rate_sample *rs, int ce_ratio)
-{
 }
 
 /* Each round trip of BBR_BW_PROBE_UP, double volume of probing data. */
@@ -1163,7 +1160,7 @@ static void bbr_raise_inflight_hi_slope(struct sock *sk)
 	u32 growth_this_round, cnt;
 
 	/* Calculate "slope": packets S/Acked per inflight_hi increment. */
-	growth_this_round = 1 << bbr->bw_probe_up_rounds;
+	growth_this_round = 1U << min_t(u32, bbr->bw_probe_up_rounds, 30);
 	bbr->bw_probe_up_rounds = min(bbr->bw_probe_up_rounds + 1, 30);
 	cnt = tp->snd_cwnd / growth_this_round;
 	cnt = max(cnt, 1U);
@@ -1663,25 +1660,37 @@ static bool bbr_adapt_upper_bounds(struct sock *sk,
 			return true;  /* yes, decided state transition */
 		}
 	}
-	if (bbr_is_inflight_too_high(sk, rs->losses, tcp_packets_in_flight(tp), tp->delivered_ce - bbr->alpha_last_delivered_ce, tp->delivered - bbr->alpha_last_delivered)) {
-		if (bbr->bw_probe_samples)  /*  sample is from bw probing? */
-			bbr_handle_inflight_too_high(sk, tcp_packets_in_flight(tp), rs->is_app_limited);
-	} else {
-		/* Loss/ECN rate is declared safe. Adjust upper bound upward. */
+	{
+		u32 tx_inflight = max_t(u32, rs->prior_in_flight > 0 ? rs->prior_in_flight : 0,
+					tcp_packets_in_flight(tp));
+		u32 ecn_deliv = tp->delivered - bbr->alpha_last_delivered;
+		u32 ecn_ce = tp->delivered_ce - bbr->alpha_last_delivered_ce;
 
-		if (bbr->inflight_hi == ~0U)
-			return false;   /* no excess queue signals yet */
-
-		/* To be resilient to random loss, we must raise bw/inflight_hi
-		 * if we observe in any phase that a higher level is safe.
-		 */
-		if (tcp_packets_in_flight(tp) > bbr->inflight_hi) {
-			bbr->inflight_hi = tcp_packets_in_flight(tp);
+		if (!ecn_deliv && bbr->round_start) {
+			ecn_deliv = bbr->last_round_delivered;
+			ecn_ce = bbr->last_round_delivered_ce;
 		}
+		if (bbr_is_inflight_too_high(sk, rs->losses, tx_inflight,
+					     ecn_ce, ecn_deliv)) {
+			if (bbr->bw_probe_samples)  /*  sample is from bw probing? */
+				bbr_handle_inflight_too_high(sk, tx_inflight,
+							     rs->is_app_limited);
+		} else {
+			/* Loss/ECN rate is declared safe. Adjust upper bound upward. */
 
-		if (bbr->mode == BBR_PROBE_BW &&
-		    bbr->cycle_idx == BBR_BW_PROBE_UP)
-			bbr_probe_inflight_hi_upward(sk, rs);
+			if (bbr->inflight_hi == ~0U)
+				return false;   /* no excess queue signals yet */
+
+			/* To be resilient to random loss, we must raise bw/inflight_hi
+			 * if we observe in any phase that a higher level is safe.
+			 */
+			if (tx_inflight > bbr->inflight_hi)
+				bbr->inflight_hi = tx_inflight;
+
+			if (bbr->mode == BBR_PROBE_BW &&
+			    bbr->cycle_idx == BBR_BW_PROBE_UP)
+				bbr_probe_inflight_hi_upward(sk, rs);
+		}
 	}
 
 	return false;
@@ -1705,8 +1714,11 @@ static bool bbr_check_time_to_probe_bw(struct sock *sk,
 		 * computes growth_this_round as 2^n it will be roughly the
 		 * desired volume of data (inflight_hi*ecn_reprobe_gain).
 		 */
-		n = ilog2((((u64)bbr->inflight_hi *
-			    bbr_param(sk, ecn_reprobe_gain)) >> BBR_SCALE));
+		u64 reprobe = ((u64)bbr->inflight_hi *
+			       bbr_param(sk, ecn_reprobe_gain)) >> BBR_SCALE;
+
+		n = (bbr->inflight_hi == ~0U || reprobe <= 1) ?
+		    0 : min_t(u32, ilog2(reprobe), 30);
 		bbr_start_bw_probe_refill(sk, n);
 		return true;
 	}
@@ -1884,10 +1896,21 @@ static void bbr_check_loss_too_high_in_startup(struct sock *sk,
 		bbr->loss_events_in_round++;  /* update saturating counter */
 	if (bbr_param(sk, full_loss_cnt) && bbr->loss_round_start &&
 	    inet_csk(sk)->icsk_ca_state == TCP_CA_Recovery &&
-	    bbr->loss_events_in_round >= bbr_param(sk, full_loss_cnt) &&
-	    bbr_is_inflight_too_high(sk, rs->losses, tcp_packets_in_flight(tp), tp->delivered_ce - bbr->alpha_last_delivered_ce, tp->delivered - bbr->alpha_last_delivered)) {
-		bbr_handle_queue_too_high_in_startup(sk);
-		return;
+	    bbr->loss_events_in_round >= bbr_param(sk, full_loss_cnt)) {
+		u32 tx_inflight = max_t(u32, rs->prior_in_flight > 0 ? rs->prior_in_flight : 0,
+					tcp_packets_in_flight(tp));
+		u32 ecn_deliv = tp->delivered - bbr->alpha_last_delivered;
+		u32 ecn_ce = tp->delivered_ce - bbr->alpha_last_delivered_ce;
+
+		if (!ecn_deliv && bbr->round_start) {
+			ecn_deliv = bbr->last_round_delivered;
+			ecn_ce = bbr->last_round_delivered_ce;
+		}
+		if (bbr_is_inflight_too_high(sk, rs->losses, tx_inflight,
+					     ecn_ce, ecn_deliv)) {
+			bbr_handle_queue_too_high_in_startup(sk);
+			return;
+		}
 	}
 	if (bbr->loss_round_start)
 		bbr->loss_events_in_round = 0;
@@ -2020,8 +2043,7 @@ static void bbr_main(struct sock *sk, u32 ack, int flag,
 	struct bbr *bbr = bbr_priv(sk);
 	struct bbr_context ctx = { 0 };
 	bool update_model = true;
-	u32 bw, round_delivered;
-	int ce_ratio = -1;
+	u32 bw;
 
 	/* cong_control() can fire before .init has allocated our state, e.g.
 	 * tcp_rcv_synsent_state_process() -> tcp_ack() on the SYN-ACK. Bail out
@@ -2032,13 +2054,12 @@ static void bbr_main(struct sock *sk, u32 ack, int flag,
 	if (unlikely(!bbr))
 		return;
 
-	round_delivered = bbr_update_round_start(sk, rs, &ctx);
+	bbr_update_round_start(sk, rs, &ctx);
 	if (bbr->round_start) {
 		bbr->rounds_since_probe =
 			min_t(s32, bbr->rounds_since_probe + 1, 0xFF);
-		ce_ratio = bbr_update_ecn_alpha(sk);
+		bbr_update_ecn_alpha(sk);
 	}
-	bbr_plb(sk, rs, ce_ratio);
 
 	bbr->ecn_in_round  |= (bbr->ecn_eligible && (tp->ecn_flags & TCP_ECN_DEMAND_CWR));
 	bbr_calculate_bw_sample(sk, rs, &ctx);
@@ -2258,8 +2279,7 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 	    ext & (1 << (INET_DIAG_VEGASINFO - 1))) {
 		struct bbr *bbr;
 		struct tcp_bbr_info *bbr_info = &info->bbr;
-		u64 bw, bw_hi, bw_lo;
-
+		u64 bw;
 		u32 max_bw, cur_bw;
 
 		rcu_read_lock();
@@ -2272,9 +2292,6 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 		max_bw = max(bbr->bw_hi[0], bbr->bw_hi[1]);
 		cur_bw = min(max_bw, bbr->bw_lo);
 		bw = bbr_bw_bytes_per_sec(sk, cur_bw);
-		bw_hi = bbr_bw_bytes_per_sec(sk, max_bw);
-		bw_lo = bbr->bw_lo == ~0U ?
-			~0ULL : bbr_bw_bytes_per_sec(sk, bbr->bw_lo);
 
 		memset(bbr_info, 0, sizeof(*bbr_info));
 		bbr_info->bbr_bw_lo		= (u32)bw;
@@ -2283,10 +2300,6 @@ static size_t bbr_get_info(struct sock *sk, u32 ext, int *attr,
 		bbr_info->bbr_pacing_gain	= bbr->pacing_gain;
 		bbr_info->bbr_cwnd_gain		= bbr->cwnd_gain;
 		rcu_read_unlock();
-		/* extended v3 diag fields stripped on 5.10 (tcp_bbr_info
-		 * struct in 5.10 only carries bbr_bw_lo/hi/min_rtt/gain).
-		 */
-		(void)bw_hi; (void)bw_lo;
 		*attr = INET_DIAG_BBRINFO;
 		return sizeof(*bbr_info);
 	}
