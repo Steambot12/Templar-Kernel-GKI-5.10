@@ -349,9 +349,8 @@ static int devfreq_set_target(struct devfreq *devfreq, unsigned long new_freq,
 	unsigned long cur_freq;
 	int err = 0;
 
-	if (devfreq->profile->get_cur_freq)
-		devfreq->profile->get_cur_freq(devfreq->dev.parent, &cur_freq);
-	else
+	if (!devfreq->profile->get_cur_freq ||
+	    devfreq->profile->get_cur_freq(devfreq->dev.parent, &cur_freq))
 		cur_freq = devfreq->previous_freq;
 
 	freqs.old = cur_freq;
@@ -589,10 +588,11 @@ EXPORT_SYMBOL(devfreq_monitor_resume);
  */
 void devfreq_update_interval(struct devfreq *devfreq, unsigned int *delay)
 {
-	unsigned int cur_delay = devfreq->profile->polling_ms;
+	unsigned int cur_delay;
 	unsigned int new_delay = *delay;
 
 	mutex_lock(&devfreq->lock);
+	cur_delay = devfreq->profile->polling_ms;
 	devfreq->profile->polling_ms = new_delay;
 
 	if (devfreq->stop_polling)
@@ -620,7 +620,7 @@ void devfreq_update_interval(struct devfreq *devfreq, unsigned int *delay)
 		mutex_unlock(&devfreq->lock);
 		cancel_delayed_work_sync(&devfreq->work);
 		mutex_lock(&devfreq->lock);
-		if (!devfreq->stop_polling)
+		if (!devfreq->stop_polling && devfreq->profile->polling_ms)
 			queue_delayed_work(devfreq_wq, &devfreq->work,
 				msecs_to_jiffies(devfreq->profile->polling_ms));
 	}
@@ -838,6 +838,13 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	devfreq->suspend_freq = dev_pm_opp_get_suspend_opp_freq(dev);
 	atomic_set(&devfreq->suspend_count, 0);
 
+	/*
+	 * Initialize SRCU notifier head before device_register() so
+	 * devfreq_dev_release() never cleans up an uninitialized SRCU head
+	 * if registration or stats allocation fails.
+	 */
+	srcu_init_notifier_head(&devfreq->transition_notifier_list);
+
 	dev_set_name(&devfreq->dev, "%s", dev_name(dev));
 	err = device_register(&devfreq->dev);
 	if (err) {
@@ -869,8 +876,6 @@ struct devfreq *devfreq_add_device(struct device *dev,
 
 	devfreq->stats.total_trans = 0;
 	devfreq->stats.last_update = get_jiffies_64();
-
-	srcu_init_notifier_head(&devfreq->transition_notifier_list);
 
 	mutex_unlock(&devfreq->lock);
 
@@ -912,6 +917,7 @@ struct devfreq *devfreq_add_device(struct device *dev,
 	if (err) {
 		dev_err(dev, "%s: Unable to start governor for the device\n",
 			__func__);
+		devfreq->governor = NULL;
 		goto err_init;
 	}
 
@@ -1366,6 +1372,10 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 		ret = PTR_ERR(governor);
 		goto out;
 	}
+	if (!df->governor) {
+		ret = -EINVAL;
+		goto out;
+	}
 	if (df->governor == governor) {
 		ret = 0;
 		goto out;
@@ -1383,13 +1393,13 @@ static ssize_t governor_store(struct device *dev, struct device_attribute *attr,
 
 	prev_governor = df->governor;
 	df->governor = governor;
-	strncpy(df->governor_name, governor->name, DEVFREQ_NAME_LEN);
+	strscpy(df->governor_name, governor->name, DEVFREQ_NAME_LEN);
 	ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
 	if (ret) {
 		dev_warn(dev, "%s: Governor %s not started(%d)\n",
 			 __func__, df->governor->name, ret);
 		df->governor = prev_governor;
-		strncpy(df->governor_name, prev_governor->name,
+		strscpy(df->governor_name, prev_governor->name,
 			DEVFREQ_NAME_LEN);
 		ret = df->governor->event_handler(df, DEVFREQ_GOV_START, NULL);
 		if (ret) {
@@ -1531,9 +1541,9 @@ static ssize_t min_freq_store(struct device *dev, struct device_attribute *attr,
 	if (ret != 1)
 		return -EINVAL;
 
-	/* Round down to kHz for PM QoS */
-	ret = dev_pm_qos_update_request(&df->user_min_freq_req,
-					value / HZ_PER_KHZ);
+	/* Round down to kHz for PM QoS and clamp to s32 range */
+	value = min_t(unsigned long, value / HZ_PER_KHZ, S32_MAX);
+	ret = dev_pm_qos_update_request(&df->user_min_freq_req, (s32)value);
 	if (ret < 0)
 		return ret;
 
@@ -1583,11 +1593,11 @@ static ssize_t max_freq_store(struct device *dev, struct device_attribute *attr,
 	 * A value of zero means "no limit".
 	 */
 	if (value)
-		value = DIV_ROUND_UP(value, HZ_PER_KHZ);
+		value = min_t(unsigned long, DIV_ROUND_UP(value, HZ_PER_KHZ), S32_MAX);
 	else
 		value = PM_QOS_MAX_FREQUENCY_DEFAULT_VALUE;
 
-	ret = dev_pm_qos_update_request(&df->user_max_freq_req, value);
+	ret = dev_pm_qos_update_request(&df->user_max_freq_req, (s32)value);
 	if (ret < 0)
 		return ret;
 
@@ -1652,12 +1662,15 @@ static ssize_t trans_stat_show(struct device *dev,
 		return scnprintf(buf, PAGE_SIZE, "Not Supported.\n");
 
 	mutex_lock(&df->lock);
+	if (!df->stats.trans_table || !df->stats.time_in_state) {
+		mutex_unlock(&df->lock);
+		return -EAGAIN;
+	}
 	if (!df->stop_polling &&
 			devfreq_update_status(df, df->previous_freq)) {
 		mutex_unlock(&df->lock);
 		return 0;
 	}
-	mutex_unlock(&df->lock);
 
 	len += scnprintf(buf + len, PAGE_SIZE - len, "     From  :   To\n");
 	len += scnprintf(buf + len, PAGE_SIZE - len, "           :");
@@ -1667,8 +1680,10 @@ static ssize_t trans_stat_show(struct device *dev,
 		len += scnprintf(buf + len, PAGE_SIZE - len, "%10lu",
 				 df->profile->freq_table[i]);
 	}
-	if (len >= PAGE_SIZE - 1)
+	if (len >= PAGE_SIZE - 1) {
+		mutex_unlock(&df->lock);
 		return PAGE_SIZE - 1;
+	}
 
 	len += scnprintf(buf + len, PAGE_SIZE - len, "   time(ms)\n");
 
@@ -1701,6 +1716,8 @@ static ssize_t trans_stat_show(struct device *dev,
 	if (len < PAGE_SIZE - 1)
 		len += scnprintf(buf + len, PAGE_SIZE - len, "Total transition : %u\n",
 				 df->stats.total_trans);
+
+	mutex_unlock(&df->lock);
 
 	if (len >= PAGE_SIZE - 1) {
 		pr_warn_once("devfreq transition table exceeds PAGE_SIZE. Disabling\n");
@@ -1860,6 +1877,7 @@ static int devfreq_summary_show(struct seq_file *s, void *data)
 	mutex_lock(&devfreq_list_lock);
 
 	list_for_each_entry_reverse(devfreq, &devfreq_list, node) {
+		p_devfreq = NULL;
 #if IS_ENABLED(CONFIG_DEVFREQ_GOV_PASSIVE)
 		if (!strncmp(devfreq->governor_name, DEVFREQ_GOV_PASSIVE,
 							DEVFREQ_NAME_LEN)) {
@@ -1867,8 +1885,6 @@ static int devfreq_summary_show(struct seq_file *s, void *data)
 
 			if (data)
 				p_devfreq = data->parent;
-		} else {
-			p_devfreq = NULL;
 		}
 #endif
 
