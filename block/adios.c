@@ -439,9 +439,16 @@ static bool lm_update_large_buckets(struct latency_model *model,
 		}
 	}
 
-	intercept = params->base;
+	intercept = params->base * sum_weight;
 	if (sum_latency > intercept)
 		sum_latency -= intercept;
+	else
+		sum_latency = 0;
+
+	if (sum_block_size > (u64)LM_BLOCK_SIZE_THRESHOLD * sum_weight)
+		sum_block_size -= (u64)LM_BLOCK_SIZE_THRESHOLD * sum_weight;
+	else
+		sum_block_size = 1024ULL * sum_weight;
 
 	params->large_sum_delay += sum_latency;
 	params->large_sum_bsize += sum_block_size;
@@ -454,7 +461,7 @@ static void reset_buckets(struct lm_buckets *buckets)
 
 static void lm_reset_pcpu_buckets(struct latency_model *model) {
 	int cpu;
-	for_each_online_cpu(cpu) {
+	for_each_possible_cpu(cpu) {
 		reset_buckets(per_cpu_ptr(model->pcpu_buckets, cpu));
 		reset_buckets(per_cpu_ptr(model->pcpu_snapshot, cpu));
 	}
@@ -479,14 +486,9 @@ static void latency_model_update(
 
 	old_params = rcu_dereference_protected(model->params,
 				lockdep_is_held(&model->update_lock));
-	new_params = kmemdup(old_params, sizeof(*new_params), GFP_ATOMIC);
-	if (!new_params) {
-		spin_unlock_irqrestore(&model->update_lock, flags);
-		return;
-	}
 
 	// Aggregate deltas from per-CPU buckets using snapshot-delta method
-	for_each_online_cpu(cpu) {
+	for_each_possible_cpu(cpu) {
 		pcpu_b = per_cpu_ptr(model->pcpu_buckets, cpu);
 		snap   = per_cpu_ptr(model->pcpu_snapshot, cpu);
 
@@ -525,9 +527,20 @@ static void latency_model_update(
 	large_weight = lm_count_large_entries(aggr->large_bucket);
 
 	now = jiffies;
-	time_elapsed = unlikely(!new_params->base) ||
-		new_params->last_update_jiffies +
+	time_elapsed = unlikely(!old_params->base) ||
+		old_params->last_update_jiffies +
 		msecs_to_jiffies(LM_INTERVAL_THRESHOLD) <= now;
+
+	if (!small_weight && !large_weight) {
+		spin_unlock_irqrestore(&model->update_lock, flags);
+		return;
+	}
+
+	new_params = kmemdup(old_params, sizeof(*new_params), GFP_ATOMIC);
+	if (!new_params) {
+		spin_unlock_irqrestore(&model->update_lock, flags);
+		return;
+	}
 
 	if (small_weight && (time_elapsed ||
 			LM_SAMPLES_THRESHOLD <= small_weight || !new_params->base)) {
@@ -543,6 +556,12 @@ static void latency_model_update(
 		memset(&aggr->large_bucket[0], 0, sizeof(aggr->large_bucket));
 	}
 
+	if (!small_processed && !large_processed) {
+		kfree(new_params);
+		spin_unlock_irqrestore(&model->update_lock, flags);
+		return;
+	}
+
 	if (small_processed && likely(new_params->small_count))
 		new_params->base = div64_u64(new_params->small_sum_delay,
 			new_params->small_count);
@@ -551,8 +570,7 @@ static void latency_model_update(
 		new_params->slope = div64_u64(new_params->large_sum_delay,
 			DIV_ROUND_UP_ULL(new_params->large_sum_bsize, 1024));
 
-	if (small_processed || large_processed || time_elapsed)
-		new_params->last_update_jiffies = now;
+	new_params->last_update_jiffies = now;
 
 	rcu_assign_pointer(model->params, new_params);
 	spin_unlock_irqrestore(&model->update_lock, flags);
@@ -808,6 +826,18 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 				  enum elv_merge type) {
 	bool dl_idx = adios_optype_not_read(req);
 	struct adios_data *ad = q->elevator->elevator_data;
+	struct adios_rq_data *rd = get_rq_data(req);
+
+	if (rd) {
+		rd->block_size = blk_rq_bytes(req);
+		if (!rd->in_flight) {
+			u8 optype = adios_optype(req);
+
+			if (optype < ADIOS_OTHER)
+				rd->pred_lat = latency_model_predict(
+					&ad->latency_model[optype], rd->block_size);
+		}
+	}
 
 	del_from_dl_tree(ad, dl_idx, req);
 	if (!add_to_dl_tree(ad, dl_idx, req)) {
@@ -822,8 +852,19 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 static void adios_merged_requests(struct request_queue *q, struct request *req,
 				   struct request *next) {
 	struct adios_data *ad = q->elevator->elevator_data;
+	struct adios_rq_data *rd = get_rq_data(req);
 
 	lockdep_assert_held(&ad->lock);
+	if (rd) {
+		rd->block_size = blk_rq_bytes(req);
+		if (!rd->in_flight) {
+			u8 optype = adios_optype(req);
+
+			if (optype < ADIOS_OTHER)
+				rd->pred_lat = latency_model_predict(
+					&ad->latency_model[optype], rd->block_size);
+		}
+	}
 	remove_request(ad, next);
 }
 
@@ -1293,7 +1334,7 @@ found:
 static void update_timer_callback(struct timer_list *t) {
 	struct adios_data *ad = from_timer(ad, t, update_timer);
 
-	for (u8 optype = 0; optype < ADIOS_OPTYPES; optype++)
+	for (u8 optype = 0; optype < ADIOS_OTHER; optype++)
 		latency_model_update(ad, &ad->latency_model[optype]);
 }
 
