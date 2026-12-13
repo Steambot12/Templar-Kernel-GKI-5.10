@@ -125,10 +125,8 @@ static bool nm_resolve_rule_from_leaf(struct nm_leaf *leaf, uid_t fsuid, struct 
     out->leaf = (rule->flags & (NM_FLAG_IS_DIR | NM_FLAG_WHITEOUT)) ? NULL : leaf;
     if (out->leaf && !atomic_inc_not_zero(&out->leaf->refs))
         return false;
-    if (out->this_dir && !atomic_inc_not_zero(&out->this_dir->refs)) {
-        if (out->leaf) nm_leaf_put(out->leaf);
+    if (out->this_dir && !atomic_inc_not_zero(&out->this_dir->refs))
         return false;
-    }
     if (out->r_path.dentry) path_get(&out->r_path);
     return true;
 }
@@ -658,9 +656,9 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
         return -EPERM;
 
     /*
-     * Before a real child leaves old_dir, detach any &old_ops->fake_dops
-     * pointer so old_dentry can never retain a dangling d_op if old_dir
-     * is later evicted and old_ops is freed via kfree_rcu().
+     * Before a real child leaves old_dir (or new_dentry leaves new_dir under
+     * RENAME_EXCHANGE), detach any &*_ops->fake_dops pointer so neither dentry
+     * can retain a dangling d_op if its former parent is evicted and freed.
      */
     if (old_dir != new_dir) {
         rcu_read_lock();
@@ -674,6 +672,19 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
                     old_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
             }
             spin_unlock(&old_dentry->d_lock);
+        }
+        if (flags & RENAME_EXCHANGE) {
+            struct nm_dir_ops *new_ops = nm_get_nm_iop(rcu_dereference(new_dir->i_op));
+            if (new_ops) {
+                const struct dentry_operations *orig_dops = nm_get_orig_dops(new_ops);
+                spin_lock(&new_dentry->d_lock);
+                if (new_dentry->d_op == &new_ops->fake_dops) {
+                    new_dentry->d_op = orig_dops;
+                    if (!orig_dops || !orig_dops->d_revalidate)
+                        new_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+                }
+                spin_unlock(&new_dentry->d_lock);
+            }
         }
         rcu_read_unlock();
     }
@@ -822,11 +833,16 @@ static ssize_t nm_write_iter(struct kiocb *iocb, struct iov_iter *from)
     if (!real_file || !real_file->f_op->write_iter) return -EINVAL;
     if (unlikely(!is_sync_kiocb(iocb))) return -EOPNOTSUPP;
 
-    file_start_write(real_file);
+    bool diff_sb = file_inode(file)->i_sb != file_inode(real_file)->i_sb;
+
+    /* Avoid recursive sb_start_write() deadlock when virtual & backing share sb */
+    if (diff_sb)
+        file_start_write(real_file);
     iocb->ki_filp = real_file;
     ret = real_file->f_op->write_iter(iocb, from);
     iocb->ki_filp = file;
-    file_end_write(real_file);
+    if (diff_sb)
+        file_end_write(real_file);
     if (ret > 0) nm_sync_inode_size(file_inode(file), file_inode(real_file));
 
     return ret;
@@ -1250,6 +1266,8 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
 static int nm_d_weak_revalidate(struct dentry *dentry, unsigned int flags)
 {
+    if (flags & LOOKUP_RCU)
+        return -ECHILD;
     return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags, true);
 }
 
@@ -1259,6 +1277,8 @@ static int nm_d_revalidate(struct inode *parent_inode, const struct qstr *name, 
 }
 #else
 static int nm_d_revalidate(struct dentry *dentry, unsigned int flags) {
+    if (flags & LOOKUP_RCU)
+        return -ECHILD;
     return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags, false);
 }
 #endif
@@ -1540,19 +1560,21 @@ static void nm_clear_dops_sb(struct super_block *sb)
         bool is_virtual = nm_inode_is_virtual(inode);
         spin_lock(&inode->i_lock);
         for_each_alias(dentry, inode) {
-            spin_lock(&dentry->d_lock);
+            /* Use trylock to avoid VFS d_lock -> i_lock AB-BA inversion */
+            if (!spin_trylock(&dentry->d_lock))
+                continue;
             nm_clear_dentry_dop_locked(dentry);
             if (S_ISDIR(inode->i_mode)) {
                 list_for_each_entry(child, &dentry->d_subdirs, d_child) {
-                    spin_lock_nested(&child->d_lock, DENTRY_D_LOCK_NESTED);
+                    if (!spin_trylock(&child->d_lock))
+                        continue;
                     nm_clear_dentry_dop_locked(child);
                     spin_unlock(&child->d_lock);
                 }
             }
-            spin_unlock(&dentry->d_lock);
-
             if (is_virtual)
-                d_drop(dentry);
+                __d_drop(dentry);
+            spin_unlock(&dentry->d_lock);
         }
         spin_unlock(&inode->i_lock);
     }
