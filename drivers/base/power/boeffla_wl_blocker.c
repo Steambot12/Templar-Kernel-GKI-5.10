@@ -44,6 +44,8 @@
 #include <linux/device.h>
 #include <linux/miscdevice.h>
 #include <linux/printk.h>
+#include <linux/rcupdate.h>
+#include <linux/slab.h>
 #include "boeffla_wl_blocker.h"
 
 
@@ -55,26 +57,31 @@ char list_wl[LENGTH_LIST_WL] = {0};
 char list_wl_default[LENGTH_LIST_WL_DEFAULT] = LIST_WL_DEFAULT;
 static DEFINE_MUTEX(wl_blocker_lock);
 
-extern char list_wl_search[LENGTH_LIST_WL_SEARCH];
-extern bool wl_blocker_active;
-extern bool wl_blocker_debug;
-
 
 /*****************************************/
 // internal functions
 /*****************************************/
 
-static void build_search_string(const char *list1, const char *list2)
+static int build_search_string(const char *list1, const char *list2)
 {
-	/* Rebuilt in place, unlocked: a concurrent reader can match against a
-	 * mixed old/new string for one scnprintf(), but never reads out of
-	 * bounds. Not worth a lock in the wakeup path. */
-	scnprintf(list_wl_search, LENGTH_LIST_WL_SEARCH, ";%s;%s;", list1, list2);
+	struct wl_search_buf *next, *old;
+	size_t len = strlen(list1) + strlen(list2) + 4;
 
-	/* Either list non-empty. The old strlen(search) > 5 test measured the
-	 * delimiter-wrapped string, so a short entry (";a;;") left the blocker
-	 * off and the write silently did nothing. */
+	next = kzalloc(sizeof(*next) + len, GFP_KERNEL);
+	if (!next)
+		return -ENOMEM;
+
+	next->dynamic = true;
+	scnprintf(next->buf, len, ";%s;%s;", list1, list2);
+
+	old = rcu_replace_pointer(wl_blocker_search, next,
+				  lockdep_is_held(&wl_blocker_lock));
 	WRITE_ONCE(wl_blocker_active, list1[0] || list2[0]);
+
+	if (old && old->dynamic)
+		kfree_rcu(old, rcu);
+
+	return 0;
 }
 
 
@@ -113,7 +120,10 @@ static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribu
 	mutex_lock(&wl_blocker_lock);
 	memcpy(list_wl, buf, len);
 	list_wl[len] = '\0';
-	build_search_string(list_wl_default, list_wl);
+	if (build_search_string(list_wl_default, list_wl)) {
+		mutex_unlock(&wl_blocker_lock);
+		return -ENOMEM;
+	}
 	mutex_unlock(&wl_blocker_lock);
 
 	return n;
@@ -151,7 +161,10 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 	mutex_lock(&wl_blocker_lock);
 	memcpy(list_wl_default, buf, len);
 	list_wl_default[len] = '\0';
-	build_search_string(list_wl_default, list_wl);
+	if (build_search_string(list_wl_default, list_wl)) {
+		mutex_unlock(&wl_blocker_lock);
+		return -ENOMEM;
+	}
 	mutex_unlock(&wl_blocker_lock);
 
 	return n;
@@ -161,29 +174,19 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 // show debug information of driver internals
 static ssize_t debug_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
+	struct wl_search_buf *cur;
 	ssize_t ret;
 
 	mutex_lock(&wl_blocker_lock);
+	cur = rcu_dereference_protected(wl_blocker_search,
+					lockdep_is_held(&wl_blocker_lock));
 	ret = sysfs_emit(buf,
 			 "Debug status: %d\n\nUser list: %s\nDefault list: %s\n"
 			 "Search list: %s\nActive: %d\n",
 			 READ_ONCE(wl_blocker_debug), list_wl, list_wl_default,
-			 list_wl_search, READ_ONCE(wl_blocker_active));
+			 cur ? cur->buf : "", READ_ONCE(wl_blocker_active));
 	mutex_unlock(&wl_blocker_lock);
 	return ret;
-}
-
-
-static int parse_strtoul(const char *buf, unsigned long max, unsigned long *value)
-{
-	char *endp;
-
-	*value = simple_strtoul(skip_spaces(buf), &endp, 0);
-	endp = skip_spaces(endp);
-	if (*endp || *value > max)
-		return -EINVAL;
-
-	return 0;
 }
 
 
@@ -191,19 +194,14 @@ static int parse_strtoul(const char *buf, unsigned long max, unsigned long *valu
 static ssize_t debug_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
-	ssize_t ret = -EINVAL;
-	unsigned long val;
+	bool val;
+	int ret;
 
-	// check data and store if valid
-	ret = parse_strtoul(buf, 1, &val);
-
+	ret = kstrtobool(buf, &val);
 	if (ret)
 		return ret;
 
-	if (val)
-		wl_blocker_debug = true;
-	else
-		wl_blocker_debug = false;
+	WRITE_ONCE(wl_blocker_debug, val);
 
 	return count;
 }
@@ -263,14 +261,17 @@ static int boeffla_wl_blocker_init(void)
 	int ret;
 
 	// initialize default search string
+	mutex_lock(&wl_blocker_lock);
 	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_lock);
 
 	// register boeffla wakelock blocker control device with attribute groups
 	ret = misc_register(&boeffla_wl_blocker_control_device);
-	if (ret)
+	if (ret) {
 		pr_err("Boeffla WL blocker: misc_register failed: %d\n", ret);
-	else
-		pr_info("Boeffla WL blocker: driver version %s started\n", BOEFFLA_WL_BLOCKER_VERSION);
+		return ret;
+	}
+	pr_info("Boeffla WL blocker: driver version %s started\n", BOEFFLA_WL_BLOCKER_VERSION);
 
 	return 0;
 }

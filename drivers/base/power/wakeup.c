@@ -35,7 +35,15 @@ suspend_state_t pm_suspend_target_state;
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
 #include "boeffla_wl_blocker.h"
 
-char list_wl_search[LENGTH_LIST_WL_SEARCH] = ";" LIST_WL_DEFAULT ";;";
+static struct {
+	struct wl_search_buf hdr;
+	char buf[sizeof(";" LIST_WL_DEFAULT ";;")];
+} wl_search_initial = {
+	.hdr = { .dynamic = false },
+	.buf = ";" LIST_WL_DEFAULT ";;",
+};
+
+struct wl_search_buf __rcu *wl_blocker_search = &wl_search_initial.hdr;
 bool wl_blocker_active = true;
 bool wl_blocker_debug = false;
 
@@ -627,34 +635,40 @@ static void wakeup_source_activate(struct wakeup_source *ws)
  * under SRCU without ws->lock. */
 static bool wl_blocker_listed(struct wakeup_source *ws)
 {
+	struct wl_search_buf *cur;
 	char needle[128];
 	int length;
+	bool found = false;
 
 	if (!ws || !ws->name || !READ_ONCE(wl_blocker_active))
 		return false;
 
-	/* Whole ';'-delimited token. The search string is delimited at both
-	 * ends, so ";name;" matches the first and last entry too. A bare
-	 * substring test also blocked any name contained in a longer listed
-	 * entry -- unlisted blocks that no list edit could undo. */
 	length = strlen(ws->name);
 	if (length < 1 || (size_t)length + 3 > sizeof(needle))
 		return false;	/* over-long name: fail safe, do not block */
 
 	scnprintf(needle, sizeof(needle), ";%s;", ws->name);
 
-	return strstr(list_wl_search, needle) != NULL;
+	rcu_read_lock();
+	cur = rcu_dereference(wl_blocker_search);
+	if (cur)
+		found = strstr(cur->buf, needle) != NULL;
+	rcu_read_unlock();
+
+	return found;
 }
 
 // AP: Function to check if a wakelock is on the wakelock blocker list
 static bool check_for_block(struct wakeup_source *ws, bool hard)
 {
+	bool dbg;
+
 	if (!ws)
 		return false;
 
-	// if debug mode on, print every wakelock requested
-	if (wl_blocker_debug)
-		printk("Boeffla WL blocker: %s requested\n", ws->name);
+	dbg = READ_ONCE(wl_blocker_debug);
+	if (unlikely(dbg))
+		pr_info_ratelimited("Boeffla WL blocker: %s requested\n", ws->name);
 
 	/* A hard event is a system wake signal (power key, wake IRQ) that must
 	 * abort an in-flight suspend. Never block one, whatever the list says. */
@@ -664,16 +678,15 @@ static bool check_for_block(struct wakeup_source *ws, bool hard)
 	if (!wl_blocker_listed(ws))
 		return false;
 
-	// wake lock is in list, print it if debug mode on
-	if (wl_blocker_debug)
-		printk("Boeffla WL blocker: %s blocked\n", ws->name);
+	if (unlikely(dbg))
+		pr_info_ratelimited("Boeffla WL blocker: %s blocked\n", ws->name);
 
 	// if it is currently active, deactivate it immediately + log in debug mode
 	if (ws->active) {
 		wakeup_source_deactivate(ws);
 
-		if (wl_blocker_debug)
-			printk("Boeffla WL blocker: %s killed\n", ws->name);
+		if (unlikely(dbg))
+			pr_info_ratelimited("Boeffla WL blocker: %s killed\n", ws->name);
 	}
 
 	// finally block it
@@ -1002,7 +1015,6 @@ void pm_print_active_wakeup_sources(void)
 	list_for_each_entry_rcu_locked(ws, &wakeup_sources, entry) {
 		if (ws->active) {
 			pm_pr_dbg("active wakeup source: %s\n", ws->name);
-			pr_info("active wakeup source: %s\n", ws->name);
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
 			/* Report path: use the predicate, not check_for_block()
 			 * -- that deactivates the source. */

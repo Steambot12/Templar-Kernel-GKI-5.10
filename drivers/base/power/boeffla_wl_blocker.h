@@ -44,3 +44,13 @@
 #define LENGTH_LIST_WL_DEFAULT			LENGTH_LIST_WL
 /* ";default;user;" -- three delimiters plus the terminator. */
 #define LENGTH_LIST_WL_SEARCH			(LENGTH_LIST_WL_DEFAULT + LENGTH_LIST_WL + 4)
+
+struct wl_search_buf {
+	struct rcu_head rcu;
+	bool dynamic;
+	char buf[];
+};
+
+extern struct wl_search_buf __rcu *wl_blocker_search;
+extern bool wl_blocker_active;
+extern bool wl_blocker_debug;
