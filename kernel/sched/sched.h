@@ -459,6 +459,24 @@ struct task_group {
 #define MAX_SHARES		(1UL << 18)
 #endif
 
+extern struct task_group *sched_top_app_tg;
+
+static inline bool sched_task_is_top_app(struct task_struct *p)
+{
+	struct task_group *top_tg = READ_ONCE(sched_top_app_tg);
+	struct cgroup_subsys_state *css;
+	bool ret = false;
+
+	if (!top_tg)
+		return false;
+	rcu_read_lock();
+	css = task_css(p, cpu_cgrp_id);
+	if (css && container_of(css, struct task_group, css) == top_tg)
+		ret = true;
+	rcu_read_unlock();
+	return ret;
+}
+
 typedef int (*tg_visitor)(struct task_group *, void *);
 
 extern int walk_tg_tree_from(struct task_group *from,
@@ -524,6 +542,11 @@ static inline void set_task_rq_fair(struct sched_entity *se,
 #else /* CONFIG_CGROUP_SCHED */
 
 struct cfs_bandwidth { };
+
+static inline bool sched_task_is_top_app(struct task_struct *p)
+{
+	return false;
+}
 
 #endif	/* CONFIG_CGROUP_SCHED */
 

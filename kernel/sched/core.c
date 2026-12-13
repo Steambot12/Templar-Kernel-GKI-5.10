@@ -8051,37 +8051,34 @@ cpu_cgroup_css_alloc(struct cgroup_subsys_state *parent_css)
 	return &tg->css;
 }
 
+struct task_group *sched_top_app_tg __read_mostly;
+
 /* Expose task group only after completing cgroup initialization */
 static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 	struct task_group *parent = css_tg(css->parent);
+	const char *name = (css->cgroup && css->cgroup->kn) ?
+				css->cgroup->kn->name : NULL;
 
 	if (parent)
 		sched_online_group(tg, parent);
 
-#ifdef CONFIG_UCLAMP_TASK_GROUP
-	{
-		const char *name = (css->cgroup && css->cgroup->kn) ?
-					css->cgroup->kn->name : NULL;
-		bool is_top_app = name && !strcmp(name, "top-app");
+	if (name && !strcmp(name, "top-app"))
+		WRITE_ONCE(sched_top_app_tg, tg);
 
-		/* Propagate the effective uclamp value for the new group */
-		mutex_lock(&uclamp_mutex);
-		rcu_read_lock();
-		if (is_top_app) {
-			/*
-			 * Protect foreground UI/render threads from BORE burst
-			 * demotion and deep-idle placement without touching
-			 * background/system-background uclamp.max (which must
-			 * remain uncapped for lockscreen TWS Bluetooth audio).
-			 */
-			tg->latency_sensitive = 1;
-		}
-		cpu_util_update_eff(css);
-		rcu_read_unlock();
-		mutex_unlock(&uclamp_mutex);
-	}
+#ifdef CONFIG_UCLAMP_TASK_GROUP
+	/*
+	 * Propagate the effective uclamp value for the new group without
+	 * hardcoding tg->latency_sensitive = 1 on top-app (which breaks
+	 * WALT/EAS energy-awareness during normal daily use) or capping
+	 * background/system-background (which breaks lockscreen TWS BT audio).
+	 */
+	mutex_lock(&uclamp_mutex);
+	rcu_read_lock();
+	cpu_util_update_eff(css);
+	rcu_read_unlock();
+	mutex_unlock(&uclamp_mutex);
 #endif
 
 	trace_android_rvh_cpu_cgroup_online(css);
@@ -8092,6 +8089,8 @@ static void cpu_cgroup_css_released(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 
+	if (READ_ONCE(sched_top_app_tg) == tg)
+		WRITE_ONCE(sched_top_app_tg, NULL);
 	sched_offline_group(tg);
 }
 
