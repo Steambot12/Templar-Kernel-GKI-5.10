@@ -1478,24 +1478,19 @@ static void rcu_cleanup_after_idle(void)
 static int __init rcu_nocb_setup(char *str)
 {
 	static bool rcu_nocb_mask_set;
+	cpumask_t parsed;
 
-	/*
-	 * First valid parse wins. The house defconfig fragment bakes in
-	 * rcu_nocbs=0-3; HOS 4 vendor bootconfig appends rcu_nocbs=0-7
-	 * after it, which used to overwrite the mask and offload every
-	 * core: per-core rcuo kthreads + lazy-flush hrtimers then keep
-	 * the whole SoC out of deep sleep during doze. The fragment is
-	 * the source of truth, so keep the first value.
-	 */
 	if (rcu_nocb_mask_set)
 		return 1;
 
+	if (!strcasecmp(str, "all")) {
+		cpumask_setall(&parsed);
+	} else if (cpulist_parse(str, &parsed)) {
+		return 1; /* unparseable: leave mask unallocated/untouched */
+	}
+
 	alloc_bootmem_cpumask_var(&rcu_nocb_mask);
-	if (!strcasecmp(str, "all"))
-		cpumask_setall(rcu_nocb_mask);
-	else
-		if (cpulist_parse(str, rcu_nocb_mask))
-			return 1; /* unparseable: leave the mask untouched */
+	cpumask_copy(rcu_nocb_mask, &parsed);
 	rcu_nocb_mask_set = true;
 	return 1;
 }
@@ -1697,27 +1692,20 @@ static void wake_nocb_gp(struct rcu_data *rdp, bool force,
  * override at boot with rcu_lazy_flush_ms= if needed.
  */
 #define LAZY_FLUSH_JIFFIES (10 * HZ)
-static unsigned long jiffies_lazy_flush = LAZY_FLUSH_JIFFIES;
+static unsigned long jiffies_lazy_flush __read_mostly = LAZY_FLUSH_JIFFIES;
 
 unsigned long rcu_get_jiffies_lazy_flush(void)
 {
 	return jiffies_lazy_flush;
 }
-EXPORT_SYMBOL(rcu_get_jiffies_lazy_flush);
 
-/*
- * Runtime knob for the lazy flush interval, letting a build pin a
- * longer batch window (e.g. 60s) without rebuilding.  Keep it short
- * on offloaded (NOCB) cores: lazy-flush timers there are also the
- * deadline that schedules grace periods for entrained callbacks,
- * including rcu_barrier().
- */
 static int __init setup_rcu_lazy_flush_ms(char *str)
 {
 	unsigned long ms;
 
 	if (kstrtoul(str, 0, &ms))
 		return 0;
+	ms = clamp_t(unsigned long, ms, 100UL, 60000UL);
 	jiffies_lazy_flush = msecs_to_jiffies(ms);
 	if (!jiffies_lazy_flush)
 		jiffies_lazy_flush = LAZY_FLUSH_JIFFIES;
@@ -2070,6 +2058,7 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 	bool gotcbs = false;
 	unsigned long j = jiffies;
 	bool lazy = false;
+	unsigned long earliest_lazy = 0;
 	bool needwait_gp = false; // This prevents actual uninitialized use.
 	bool needwake;
 	bool needwake_gp;
@@ -2117,10 +2106,16 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 		if (bypass_ncbs) {
 			trace_rcu_nocb_wake(rcu_state.name, rdp->cpu,
 					    bypass_ncbs == lazy_ncbs ? TPS("Lazy") : TPS("Bypass"));
-			if (bypass_ncbs == lazy_ncbs)
+			if (bypass_ncbs == lazy_ncbs) {
+				unsigned long dl = READ_ONCE(rdp->nocb_bypass_first) +
+						   rcu_get_jiffies_lazy_flush();
+
+				if (!lazy || time_before(dl, earliest_lazy))
+					earliest_lazy = dl;
 				lazy = true;
-			else
+			} else {
 				bypass = true;
+			}
 		}
 		rnp = rdp->mynode;
 		// Advance callbacks if helpful and low contention.
@@ -2167,11 +2162,19 @@ static void nocb_gp_wait(struct rcu_data *my_rdp)
 	my_rdp->nocb_gp_gp = needwait_gp;
 	my_rdp->nocb_gp_seq = needwait_gp ? wait_gp_seq : 0;
 	if (!rcu_nocb_poll) {
-		// If bypass list only has lazy CBs. Add a deferred lazy wake up.
+		// If bypass list only has lazy CBs. Add a deferred lazy wake up
+		// preserving the earliest remaining lazy deadline across the group.
 		if (lazy && !bypass) {
 			rcu_nocb_lock_irqsave(my_rdp, flags);
-			wake_nocb_gp_defer(my_rdp, RCU_NOCB_WAKE_LAZY,
-					   TPS("WakeLazyIsDeferred"));
+			if (my_rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_NOT) {
+				unsigned long target = time_after(earliest_lazy, jiffies) ?
+						       earliest_lazy : (jiffies + 1);
+
+				mod_timer(&my_rdp->nocb_timer, target);
+				WRITE_ONCE(my_rdp->nocb_defer_wakeup, RCU_NOCB_WAKE_LAZY);
+				trace_rcu_nocb_wake(rcu_state.name, my_rdp->cpu,
+						    TPS("WakeLazyIsDeferred"));
+			}
 			rcu_nocb_unlock_irqrestore(my_rdp, flags);
 		// Otherwise add a deferred bypass wake up.
 		} else if (bypass) {
@@ -2390,7 +2393,7 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 	/* Snapshot count of all CPUs */
 	for_each_cpu(cpu, rcu_nocb_mask) {
 		struct rcu_data *rdp = per_cpu_ptr(&rcu_data, cpu);
-		int _count;
+		long _count;
 
 		if (!READ_ONCE(rdp->lazy_len))
 			continue;
@@ -2403,7 +2406,7 @@ lazy_rcu_shrink_scan(struct shrinker *shrink, struct shrink_control *sc)
 		}
 		rcu_nocb_try_flush_bypass(rdp, jiffies);
 		{
-			int flushed = _count - READ_ONCE(rdp->lazy_len);
+			long flushed = _count - READ_ONCE(rdp->lazy_len);
 
 			if (flushed > 0) {
 				wake_nocb_gp(rdp, false, flags);
