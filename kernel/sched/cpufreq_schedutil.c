@@ -132,7 +132,7 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 
 	delta_ns = time - sg_policy->last_freq_update_time;
 
-	return delta_ns >= sg_policy->freq_update_delay_ns;
+	return delta_ns >= READ_ONCE(sg_policy->freq_update_delay_ns);
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
@@ -1027,7 +1027,7 @@ void rfx_get_util_gki510(int cpu, unsigned long boost,
 		util = max_cap;
 		goto boosted;
 	}
-	if (rq->cfs.h_nr_running || rq->rt.rt_nr_running)
+	if (READ_ONCE(rq->cfs.h_nr_running) || READ_ONCE(rq->rt.rt_nr_running))
 		util = uclamp_rq_util_with(rq, cpu_util_cfs(rq) + cpu_util_rt(rq), NULL);
 	else
 		util = cpu_util_cfs(rq) + cpu_util_rt(rq);
@@ -1091,7 +1091,18 @@ unsigned long sched_cpu_util(int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
 	unsigned long max_cap = arch_scale_cpu_capacity(cpu);
-	unsigned long util = cpu_util_cfs(rq) + cpu_util_rt(rq);
+	unsigned long irq = cpu_util_irq(rq);
+	unsigned long util;
+
+	if (unlikely(irq >= max_cap))
+		return max_cap;
+
+	util = cpu_util_cfs(rq) + cpu_util_rt(rq) + cpu_util_dl(rq);
+	if (util >= max_cap)
+		return max_cap;
+
+	util = scale_irq_capacity(util, irq, max_cap);
+	util += irq;
 
 	return min(util, max_cap);
 }
