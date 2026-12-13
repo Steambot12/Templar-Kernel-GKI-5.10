@@ -268,9 +268,14 @@ struct rcu_data {
 #define RCU_NOCB_WAKE		3
 #define RCU_NOCB_WAKE_FORCE	4
 
+#define RCU_JIFFIES_TILL_FIRST_FQS (1 + (HZ > 300) + (HZ > 500))
+					/* For jiffies_till_first_fqs: keep */
+					/*  1-tick (3.33ms) latency at HZ=300. */
+
 #define RCU_JIFFIES_TILL_FORCE_QS (1 + (HZ > 250) + (HZ > 500))
-					/* For jiffies_till_first_fqs and */
-					/*  and jiffies_till_next_fqs. */
+					/* For jiffies_till_next_fqs: keep */
+					/*  2-tick (6.67ms) backoff at HZ=300 */
+					/*  to limit FQS kthread wakeups. */
 
 #define RCU_JIFFIES_FQS_DIV	256	/* Very large systems need more */
 					/*  delay between bouts of */

@@ -4581,14 +4581,16 @@ void rcu_init_geometry(void)
 
 	/*
 	 * Initialize any unspecified boot parameters.
-	 * The default values of jiffies_till_first_fqs and
-	 * jiffies_till_next_fqs are set to the RCU_JIFFIES_TILL_FORCE_QS
-	 * value, which is a function of HZ, then adding one for each
-	 * RCU_JIFFIES_FQS_DIV CPUs that might be on the system.
+	 * Use RCU_JIFFIES_TILL_FIRST_FQS for jiffies_till_first_fqs so HZ=300
+	 * keeps 1-tick (3.33ms) initial grace-period responsiveness instead of
+	 * jumping to 2 ticks (6.67ms), while keeping RCU_JIFFIES_TILL_FORCE_QS
+	 * for jiffies_till_next_fqs so prolonged grace periods back off to
+	 * 6.67ms and avoid excessive FQS kthread wakeups on battery.
 	 */
 	d = RCU_JIFFIES_TILL_FORCE_QS + nr_cpu_ids / RCU_JIFFIES_FQS_DIV;
 	if (jiffies_till_first_fqs == ULONG_MAX)
-		jiffies_till_first_fqs = d;
+		jiffies_till_first_fqs = RCU_JIFFIES_TILL_FIRST_FQS +
+					 nr_cpu_ids / RCU_JIFFIES_FQS_DIV;
 	if (jiffies_till_next_fqs == ULONG_MAX)
 		jiffies_till_next_fqs = d;
 	adjust_jiffies_till_sched_qs();
