@@ -483,16 +483,18 @@ static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
 	ssg->congestion_threshold_rqs = depth * congestion_threshold / 100U;
 
 	if (alloc_depth > ssg->rq_info_size) {
+		struct ssg_request_info *old_info = ssg->rq_info;
 		struct ssg_request_info *new_info = kcalloc(alloc_depth,
 				sizeof(struct ssg_request_info), GFP_KERNEL);
 
 		if (new_info) {
-			if (ssg->rq_info)
-				memcpy(new_info, ssg->rq_info,
+			if (old_info)
+				memcpy(new_info, old_info,
 				       ssg->rq_info_size * sizeof(*new_info));
-			kfree(ssg->rq_info);
-			ssg->rq_info = new_info;
-			ssg->rq_info_size = alloc_depth;
+			WRITE_ONCE(ssg->rq_info, new_info);
+			smp_wmb();
+			WRITE_ONCE(ssg->rq_info_size, alloc_depth);
+			kfree(old_info);
 		}
 	}
 
@@ -760,19 +762,23 @@ static void ssg_prepare_request(struct request *rq)
 
 	rqi = ssg_rq_info(ssg, rq);
 	if (likely(rqi)) {
-		struct blkcg_gq *blkg;
-
 		set_thread_group_info(rqi);
 
-		rcu_read_lock();
-		blkg = blkg_lookup(css_to_blkcg(blkcg_css()), rq->q);
-		if (blkg && blkg_tryget(blkg)) {
-			rqi->blkg = blkg;
-			ssg_blkcg_inc_rq(blkg);
-		} else {
-			rqi->blkg = NULL;
+#if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_CGROUP)
+		{
+			struct blkcg_gq *blkg;
+
+			rcu_read_lock();
+			blkg = blkg_lookup(css_to_blkcg(blkcg_css()), rq->q);
+			if (blkg && blkg_tryget(blkg)) {
+				rqi->blkg = blkg;
+				ssg_blkcg_inc_rq(blkg);
+			} else {
+				rqi->blkg = NULL;
+			}
+			rcu_read_unlock();
 		}
-		rcu_read_unlock();
+#endif
 	}
 
 	if (ssg_op_is_async_write(rq->cmd_flags))
@@ -817,11 +823,13 @@ static void ssg_finish_request(struct request *rq)
 	rqi = ssg_rq_info(ssg, rq);
 	if (likely(rqi)) {
 		clear_thread_group_info(rqi);
+#if IS_ENABLED(CONFIG_MQ_IOSCHED_SSG_CGROUP)
 		if (rqi->blkg) {
 			ssg_blkcg_dec_rq(rqi->blkg);
 			blkg_put(rqi->blkg);
 			rqi->blkg = NULL;
 		}
+#endif
 	}
 
 	if (ssg_op_is_async_write(rq->cmd_flags))
@@ -887,7 +895,7 @@ static ssize_t __FUNC(struct elevator_queue *e, const char *page, size_t count)	
 }
 STORE_FUNCTION(ssg_read_expire_store, &ssg->fifo_expire[READ], 0, INT_MAX, 1);
 STORE_FUNCTION(ssg_write_expire_store, &ssg->fifo_expire[WRITE], 0, INT_MAX, 1);
-STORE_FUNCTION(ssg_max_write_starvation_store, &ssg->max_write_starvation, INT_MIN, INT_MAX, 0);
+STORE_FUNCTION(ssg_max_write_starvation_store, &ssg->max_write_starvation, 0, INT_MAX, 0);
 STORE_FUNCTION(ssg_front_merges_store, &ssg->front_merges, 0, 1, 0);
 #undef STORE_FUNCTION
 

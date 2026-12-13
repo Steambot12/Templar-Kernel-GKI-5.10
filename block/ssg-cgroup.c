@@ -101,8 +101,11 @@ static void ssg_blkcg_pd_init(struct blkg_policy_data *pd)
 		return;
 
 	atomic_set(&ssg_blkg->current_rqs, 0);
-	ssg_blkcg_set_shallow_depth(ssg_blkcg, ssg_blkg,
-			pd->blkg->q->queue_hw_ctx[0]->sched_tags);
+	if (pd->blkg && pd->blkg->q && pd->blkg->q->queue_hw_ctx &&
+	    pd->blkg->q->queue_hw_ctx[0] &&
+	    pd->blkg->q->queue_hw_ctx[0]->sched_tags)
+		ssg_blkcg_set_shallow_depth(ssg_blkcg, ssg_blkg,
+				pd->blkg->q->queue_hw_ctx[0]->sched_tags);
 }
 
 static void ssg_blkcg_pd_free(struct blkg_policy_data *pd)
