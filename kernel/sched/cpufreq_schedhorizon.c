@@ -14,17 +14,25 @@
 #include <trace/events/power.h>
 #include <trace/hooks/sched.h>
 
-static unsigned int default_efficient_freq[] = {0};
-static u64 default_up_delay[] = {0};
+#define SH_MAX_ENTRIES 64
+
+struct sh_freq_table {
+	struct rcu_head rcu;
+	unsigned int count;
+	unsigned int freqs[];
+};
+
+struct sh_delay_table {
+	struct rcu_head rcu;
+	unsigned int count;
+	u64 delays[];
+};
 
 struct sugov_tunables {
-	struct gov_attr_set	attr_set;
-	unsigned int		rate_limit_us;
-	unsigned int 		*efficient_freq;
-	int 			    nefficient_freq;
-	u64 			    *up_delay;
-	int 			    nup_delay;
-	int 			    current_step;
+	struct gov_attr_set		attr_set;
+	unsigned int			rate_limit_us;
+	struct sh_freq_table __rcu	*ef_tbl;
+	struct sh_delay_table __rcu	*ud_tbl;
 };
 
 struct sugov_policy {
@@ -39,6 +47,7 @@ struct sugov_policy {
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
 	u64	 		first_hp_request_time;
+	unsigned int		current_step;
 
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
@@ -70,51 +79,82 @@ struct sugov_cpu {
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 
-static inline int match_nearest_efficient_step(int freq, int maxstep, int *freq_table)
+static inline unsigned int match_nearest_efficient_step(unsigned int freq,
+							unsigned int maxstep,
+							const unsigned int *freq_table)
 {
-	int i;
+	unsigned int i;
 
-	for (i=0; i<maxstep; i++) {
+	for (i = 0; i < maxstep; i++) {
 		if (freq_table[i] >= freq)
 			break;
 	}
 
-	return i;
+	return i < maxstep ? i : (maxstep - 1);
 }
 
 static inline void do_freq_limit(struct sugov_policy *sg_policy, unsigned int *freq, u64 time)
 {
-	if (*freq > sg_policy->tunables->efficient_freq[sg_policy->tunables->current_step] && !sg_policy->first_hp_request_time) {
-		/* First request */
-		*freq = sg_policy->tunables->efficient_freq[sg_policy->tunables->current_step];
-		sg_policy->first_hp_request_time = time;
+	struct sh_freq_table *ef;
+	struct sh_delay_table *ud;
+	unsigned int step, max_steps;
+
+	rcu_read_lock();
+	ef = rcu_dereference(sg_policy->tunables->ef_tbl);
+	ud = rcu_dereference(sg_policy->tunables->ud_tbl);
+	if (!ef || !ud || !ef->count || !ud->count) {
+		rcu_read_unlock();
 		return;
 	}
-	
-	if (*freq < sg_policy->tunables->efficient_freq[sg_policy->tunables->current_step]) {
-		/* It's already under current efficient frequency */
-		/* Goto a lower one */
-		sg_policy->tunables->current_step = match_nearest_efficient_step(*freq, sg_policy->tunables->nefficient_freq, sg_policy->tunables->efficient_freq);
+
+	max_steps = min(ef->count, ud->count);
+	/* Skip limiting when table holds only default unconfigured 0 entry */
+	if (max_steps == 1 && ef->freqs[0] == 0) {
+		rcu_read_unlock();
+		return;
+	}
+
+	step = sg_policy->current_step;
+	if (step >= max_steps) {
+		step = 0;
+		sg_policy->current_step = 0;
 		sg_policy->first_hp_request_time = 0;
-		return;
-	} 
-	
-	if ((sg_policy->first_hp_request_time 
-		&& time < sg_policy->first_hp_request_time + sg_policy->tunables->up_delay[sg_policy->tunables->current_step])){
-		/* Restrict it */
-		*freq = sg_policy->tunables->efficient_freq[sg_policy->tunables->current_step];
-		return;
-	} 
-	
-	if (sg_policy->tunables->current_step + 1 <= sg_policy->tunables->nefficient_freq - 1
-			&& sg_policy->tunables->current_step + 1 <= sg_policy->tunables->nup_delay - 1) {
-		/* Unlock a higher efficient frequency */
-		sg_policy->tunables->current_step++;
+	}
+
+	if (*freq > ef->freqs[step] && !sg_policy->first_hp_request_time) {
+		/* First request */
+		*freq = ef->freqs[step];
 		sg_policy->first_hp_request_time = time;
-		if (*freq > sg_policy->tunables->efficient_freq[sg_policy->tunables->current_step])
-			*freq = sg_policy->tunables->efficient_freq[sg_policy->tunables->current_step];
+		rcu_read_unlock();
 		return;
 	}
+
+	if (*freq < ef->freqs[step]) {
+		/* Under current efficient frequency: step down */
+		sg_policy->current_step = match_nearest_efficient_step(*freq, max_steps,
+								       ef->freqs);
+		sg_policy->first_hp_request_time = 0;
+		rcu_read_unlock();
+		return;
+	}
+
+	if (sg_policy->first_hp_request_time &&
+	    time < sg_policy->first_hp_request_time + ud->delays[step]) {
+		/* Restrict until up_delay elapses */
+		*freq = ef->freqs[step];
+		rcu_read_unlock();
+		return;
+	}
+
+	if (step + 1 < max_steps) {
+		/* Unlock a higher efficient frequency */
+		step++;
+		sg_policy->current_step = step;
+		sg_policy->first_hp_request_time = time;
+		if (*freq > ef->freqs[step])
+			*freq = ef->freqs[step];
+	}
+	rcu_read_unlock();
 }
 
 /************************ Governor internals ***********************/
@@ -141,29 +181,28 @@ static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
 		return false;
 
-	if (unlikely(sg_policy->limits_changed)) {
-		sg_policy->limits_changed = false;
+	if (unlikely(READ_ONCE(sg_policy->limits_changed))) {
+		WRITE_ONCE(sg_policy->limits_changed, false);
 		sg_policy->need_freq_update = true;
+		smp_mb();
 		return true;
 	}
 
-	/* If the last frequency wasn't set yet then we can still amend it */
-	if (sg_policy->work_in_progress)
-		return true;
-
 	delta_ns = time - sg_policy->last_freq_update_time;
 
-	return delta_ns >= sg_policy->freq_update_delay_ns;
+	return delta_ns >= READ_ONCE(sg_policy->freq_update_delay_ns);
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 				   unsigned int next_freq)
 {
-	if (!sg_policy->need_freq_update) {
-		if (sg_policy->next_freq == next_freq)
+	if (sg_policy->need_freq_update) {
+		sg_policy->need_freq_update = false;
+		if (sg_policy->next_freq == next_freq &&
+		    !cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			return false;
-	} else {
-		sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
+	} else if (sg_policy->next_freq == next_freq) {
+		return false;
 	}
 
 	sg_policy->next_freq = next_freq;
@@ -376,7 +415,8 @@ static inline bool sugov_cpu_is_busy(struct sugov_cpu *sg_cpu) { return false; }
 static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu, struct sugov_policy *sg_policy)
 {
 	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
-		sg_policy->limits_changed = true;
+		smp_wmb();
+	WRITE_ONCE(sg_policy->limits_changed, true);
 }
 
 static void sugov_update_single(struct update_util_data *hook, u64 time,
@@ -402,7 +442,8 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	 * Do not reduce the frequency if the CPU has not been idle
 	 * recently, as the reduction is likely to be premature then.
 	 */
-	if (sugov_cpu_is_busy(sg_cpu) && next_f < sg_policy->next_freq) {
+	if (!sg_policy->need_freq_update &&
+	    sugov_cpu_is_busy(sg_cpu) && next_f < sg_policy->next_freq) {
 		next_f = sg_policy->next_freq;
 
 		/* Restore cached freq as next_freq has changed */
@@ -506,76 +547,85 @@ static void sugov_irq_work(struct irq_work *irq_work)
 	kthread_queue_work(&sg_policy->worker, &sg_policy->work);
 }
 
-static unsigned int *resolve_data_freq (const char *buf, int *num_ret,size_t count)
+static struct sh_freq_table *resolve_data_freq(const char *buf, size_t count)
 {
-	const char *cp;
-	unsigned int *output;
-	int num = 1, i;
+	char *kbuf, *p, *tok;
+	unsigned int vals[SH_MAX_ENTRIES];
+	unsigned int n = 0;
+	struct sh_freq_table *tbl;
 
-	cp = buf;
-	while ((cp = strpbrk(cp + 1, " ")))
-		num++;
+	if (!count)
+		return ERR_PTR(-EINVAL);
 
-	output = kmalloc(num * sizeof(unsigned int), GFP_KERNEL);
+	kbuf = kstrndup(buf, min_t(size_t, count, PAGE_SIZE - 1), GFP_KERNEL);
+	if (!kbuf)
+		return ERR_PTR(-ENOMEM);
 
-	cp = buf;
-	i = 0;
-	while (i < num && cp-buf<count) {
-		if (sscanf(cp, "%u", &output[i++]) != 1)
-			goto err_kfree;
+	p = kbuf;
+	while ((tok = strsep(&p, " \t\n\r")) != NULL) {
+		unsigned int v;
 
-		cp = strpbrk(cp, " ");
-		if (!cp)
-			break;
-		cp++;
+		if (!*tok)
+			continue;
+		if (n >= SH_MAX_ENTRIES || kstrtouint(tok, 10, &v)) {
+			kfree(kbuf);
+			return ERR_PTR(-EINVAL);
+		}
+		vals[n++] = v;
 	}
+	kfree(kbuf);
 
-	*num_ret = num;
-	return output;
+	if (!n)
+		return ERR_PTR(-EINVAL);
 
-err_kfree:
-	kfree(output);
-	return NULL;
+	tbl = kzalloc(struct_size(tbl, freqs, n), GFP_KERNEL);
+	if (!tbl)
+		return ERR_PTR(-ENOMEM);
 
+	tbl->count = n;
+	memcpy(tbl->freqs, vals, n * sizeof(vals[0]));
+	return tbl;
 }
 
-static u64 *resolve_data_delay (const char *buf, int *num_ret,size_t count)
+static struct sh_delay_table *resolve_data_delay(const char *buf, size_t count)
 {
-	const char *cp;
-	u64 *output;
-	int num = 1, i;
-	pr_err("Started");
+	char *kbuf, *p, *tok;
+	u64 vals[SH_MAX_ENTRIES];
+	unsigned int n = 0;
+	struct sh_delay_table *tbl;
 
-	cp = buf;
-	while ((cp = strpbrk(cp + 1, " ")))
-		num++;
+	if (!count)
+		return ERR_PTR(-EINVAL);
 
-	output = kzalloc(num * sizeof(u64), GFP_KERNEL);
-	
-	cp = buf;
-	i = 0;
-	pr_err("Before while");
-	while (i < num && cp-buf < count) {
-		if (sscanf(cp, "%llu", &output[i]) == 1) {
-			output[i] = output[i] * NSEC_PER_MSEC;
-			pr_info("Got: %llu", output[i]);
-			i++;
-		} else {
-			goto err_kfree;
+	kbuf = kstrndup(buf, min_t(size_t, count, PAGE_SIZE - 1), GFP_KERNEL);
+	if (!kbuf)
+		return ERR_PTR(-ENOMEM);
+
+	p = kbuf;
+	while ((tok = strsep(&p, " \t\n\r")) != NULL) {
+		u64 ms, ns;
+
+		if (!*tok)
+			continue;
+		if (n >= SH_MAX_ENTRIES || kstrtou64(tok, 10, &ms) ||
+		    check_mul_overflow(ms, (u64)NSEC_PER_MSEC, &ns)) {
+			kfree(kbuf);
+			return ERR_PTR(-EINVAL);
 		}
-		cp = strpbrk(cp, " ");
-		if (!cp)
-			break;
-		cp++;
+		vals[n++] = ns;
 	}
+	kfree(kbuf);
 
-	*num_ret = num;
-	return output;
+	if (!n)
+		return ERR_PTR(-EINVAL);
 
-err_kfree:
-	kfree(output);
-	return NULL;
+	tbl = kzalloc(struct_size(tbl, delays, n), GFP_KERNEL);
+	if (!tbl)
+		return ERR_PTR(-ENOMEM);
 
+	tbl->count = n;
+	memcpy(tbl->delays, vals, n * sizeof(vals[0]));
+	return tbl;
 }
 
 /************************** sysfs interface ************************/
@@ -592,7 +642,7 @@ static ssize_t rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	return sprintf(buf, "%u\n", tunables->rate_limit_us);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(tunables->rate_limit_us));
 }
 
 static ssize_t
@@ -602,13 +652,14 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 	struct sugov_policy *sg_policy;
 	unsigned int rate_limit_us;
 
-	if (kstrtouint(buf, 10, &rate_limit_us))
+	if (kstrtouint(buf, 10, &rate_limit_us) || rate_limit_us > 1000000U)
 		return -EINVAL;
 
-	tunables->rate_limit_us = rate_limit_us;
+	WRITE_ONCE(tunables->rate_limit_us, rate_limit_us);
 
 	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
-		sg_policy->freq_update_delay_ns = rate_limit_us * NSEC_PER_USEC;
+		WRITE_ONCE(sg_policy->freq_update_delay_ns,
+			   (s64)rate_limit_us * NSEC_PER_USEC);
 
 	return count;
 }
@@ -616,13 +667,20 @@ rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count
 static ssize_t efficient_freq_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	int i;
+	struct sh_freq_table *ef;
+	unsigned int i;
 	ssize_t ret = 0;
 
-	for (i = 0; i < tunables->nefficient_freq; i++)
-		ret += sprintf(buf + ret, "%u%s", tunables->efficient_freq[i], " ");
-
-	sprintf(buf + ret - 1, "\n");
+	rcu_read_lock();
+	ef = rcu_dereference(tunables->ef_tbl);
+	if (ef && ef->count) {
+		for (i = 0; i < ef->count; i++)
+			ret += sysfs_emit_at(buf, ret, "%u%s", ef->freqs[i],
+					     (i + 1 < ef->count) ? " " : "\n");
+	} else {
+		ret = sysfs_emit(buf, "0\n");
+	}
+	rcu_read_unlock();
 
 	return ret;
 }
@@ -630,14 +688,21 @@ static ssize_t efficient_freq_show(struct gov_attr_set *attr_set, char *buf)
 static ssize_t up_delay_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	int i;
+	struct sh_delay_table *ud;
+	unsigned int i;
 	ssize_t ret = 0;
 
-	for (i = 0; i < tunables->nup_delay; i++)
-		ret += sprintf(buf + ret, "%u%s",
-			       (unsigned int)(tunables->up_delay[i] / NSEC_PER_MSEC), " ");
-
-	sprintf(buf + ret - 1, "\n");
+	rcu_read_lock();
+	ud = rcu_dereference(tunables->ud_tbl);
+	if (ud && ud->count) {
+		for (i = 0; i < ud->count; i++)
+			ret += sysfs_emit_at(buf, ret, "%llu%s",
+					     div_u64(ud->delays[i], NSEC_PER_MSEC),
+					     (i + 1 < ud->count) ? " " : "\n");
+	} else {
+		ret = sysfs_emit(buf, "0\n");
+	}
+	rcu_read_unlock();
 
 	return ret;
 }
@@ -646,19 +711,21 @@ static ssize_t efficient_freq_store(struct gov_attr_set *attr_set,
 					const char *buf, size_t count)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	int new_num;
-	unsigned int *new_efficient_freq = NULL, *old;
+	struct sh_freq_table *new_tbl, *old_tbl;
+	struct sugov_policy *sg_policy;
 
-	new_efficient_freq = resolve_data_freq(buf, &new_num, count);
+	new_tbl = resolve_data_freq(buf, count);
+	if (IS_ERR(new_tbl))
+		return PTR_ERR(new_tbl);
 
-	if (new_efficient_freq) {
-		old = tunables->efficient_freq;
-		tunables->efficient_freq = new_efficient_freq;
-		tunables->nefficient_freq = new_num;
-		tunables->current_step = 0;
-		if (old != default_efficient_freq)
-			kfree(old);
+	old_tbl = rcu_replace_pointer(tunables->ef_tbl, new_tbl,
+				      lockdep_is_held(&attr_set->update_lock));
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
+		sg_policy->current_step = 0;
+		sg_policy->first_hp_request_time = 0;
 	}
+	if (old_tbl)
+		kfree_rcu(old_tbl, rcu);
 
 	return count;
 }
@@ -667,19 +734,21 @@ static ssize_t up_delay_store(struct gov_attr_set *attr_set,
 					const char *buf, size_t count)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	int new_num;
-	u64 *new_up_delay = NULL, *old;
+	struct sh_delay_table *new_tbl, *old_tbl;
+	struct sugov_policy *sg_policy;
 
-	new_up_delay = resolve_data_delay(buf, &new_num, count);
+	new_tbl = resolve_data_delay(buf, count);
+	if (IS_ERR(new_tbl))
+		return PTR_ERR(new_tbl);
 
-	if (new_up_delay) {
-		old = tunables->up_delay;
-		tunables->up_delay = new_up_delay;
-		tunables->nup_delay = new_num;
-		tunables->current_step = 0;
-		if (old != default_up_delay)
-			kfree(old);
+	old_tbl = rcu_replace_pointer(tunables->ud_tbl, new_tbl,
+				      lockdep_is_held(&attr_set->update_lock));
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
+		sg_policy->current_step = 0;
+		sg_policy->first_hp_request_time = 0;
 	}
+	if (old_tbl)
+		kfree_rcu(old_tbl, rcu);
 
 	return count;
 }
@@ -699,8 +768,15 @@ ATTRIBUTE_GROUPS(sugov);
 static void sugov_tunables_free(struct kobject *kobj)
 {
 	struct gov_attr_set *attr_set = container_of(kobj, struct gov_attr_set, kobj);
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sh_freq_table *ef = rcu_dereference_protected(tunables->ef_tbl, 1);
+	struct sh_delay_table *ud = rcu_dereference_protected(tunables->ud_tbl, 1);
 
-	kfree(to_sugov_tunables(attr_set));
+	if (ef)
+		kfree_rcu(ef, rcu);
+	if (ud)
+		kfree_rcu(ud, rcu);
+	kfree(tunables);
 }
 
 static struct kobj_type sugov_tunables_ktype = {
@@ -856,10 +932,8 @@ static int sugov_init(struct cpufreq_policy *policy)
 	}
 
 	tunables->rate_limit_us = cpufreq_policy_transition_delay_us(policy);
-	tunables->efficient_freq = default_efficient_freq;
-	tunables->nefficient_freq = ARRAY_SIZE(default_efficient_freq);
-	tunables->up_delay = default_up_delay;
-	tunables->nup_delay = ARRAY_SIZE(default_up_delay);
+	RCU_INIT_POINTER(tunables->ef_tbl, NULL);
+	RCU_INIT_POINTER(tunables->ud_tbl, NULL);
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
@@ -918,12 +992,14 @@ static int sugov_start(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
 
-	sg_policy->freq_update_delay_ns	= sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
+	sg_policy->freq_update_delay_ns	= (s64)READ_ONCE(sg_policy->tunables->rate_limit_us) * NSEC_PER_USEC;
 	sg_policy->last_freq_update_time	= 0;
 	sg_policy->next_freq			= 0;
 	sg_policy->work_in_progress		= false;
 	sg_policy->limits_changed		= false;
 	sg_policy->cached_raw_freq		= 0;
+	sg_policy->first_hp_request_time	= 0;
+	sg_policy->current_step			= 0;
 
 	sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
 
@@ -972,7 +1048,8 @@ static void sugov_limits(struct cpufreq_policy *policy)
 		mutex_unlock(&sg_policy->work_lock);
 	}
 
-	sg_policy->limits_changed = true;
+	smp_wmb();
+	WRITE_ONCE(sg_policy->limits_changed, true);
 }
 
 struct cpufreq_governor schedhorizon_gov = {
