@@ -128,17 +128,17 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_THERMAL_ACC_MAX		2400000
 
 #define RFX_G_THERM_POLL_MS		1000
-#define RFX_D_THERM_POLL_MS		3000
-#define RFX_D_THERM_IDLE_POLL_MS	10000
-#define RFX_G_TEMP_PREBRAKE_MC		41000
-#define RFX_G_TEMP_SOFT_MC		42500
-#define RFX_G_TEMP_COOL_EXIT_MC		42500
-#define RFX_G_TEMP_TARGET_MC		43500
-#define RFX_G_TEMP_COOL_ENTER_MC	43800
-#define RFX_G_TEMP_CEIL_MC		44500
-#define RFX_G_TEMP_MAX_MC		45500
+#define RFX_D_THERM_POLL_MS		10000
+#define RFX_D_THERM_IDLE_POLL_MS	30000
+#define RFX_G_TEMP_PREBRAKE_MC		42000
+#define RFX_G_TEMP_SOFT_MC		43500
+#define RFX_G_TEMP_COOL_EXIT_MC		43200
+#define RFX_G_TEMP_TARGET_MC		44200
+#define RFX_G_TEMP_COOL_ENTER_MC	44200
+#define RFX_G_TEMP_CEIL_MC		45000
+#define RFX_G_TEMP_MAX_MC		46000
 #define RFX_G_TEMP_CHARGE_OFFSET_MC	1000
-#define RFX_G_TEMP_CHARGE_START_MC	38500
+#define RFX_G_TEMP_CHARGE_START_MC	39500
 #define RFX_G_TEMP_RISE_FAST_MC		500
 #define RFX_G_TEMP_INT_MAX_PCT		6
 #define RFX_G_TEMP_VALID_MIN_MC		10000
@@ -190,8 +190,8 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define RFX_G_COOL_PRIME_CAP_PCT	82
 
 /* Gaming performance lock: hold active cluster flat at eff_cap */
-#define RFX_G_LOCK_DEMAND_PCT		20
-#define RFX_G_LOCK_HOLD_NS		(500 * NSEC_PER_MSEC)
+#define RFX_G_LOCK_DEMAND_PCT		10
+#define RFX_G_LOCK_HOLD_NS		(1000 * NSEC_PER_MSEC)
 
 #define RFX_EMA_DECAY_PERIOD_NS		250000
 #define RFX_EMA_GAMING_DIVISOR		160
@@ -337,31 +337,26 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 		   power_supply_is_system_supplied() > 0 ? 1 : 0);
 
 	if (valid) {
-		int prev = rfx_prev_temp_mc;
-		int rise_trim = atomic_read(&rfx_temp_rise_trim);
+		int filt_mc = atomic_read(&rfx_dev_temp_mc);
 		int int_q8 = atomic_read(&rfx_therm_int_q8);
 		int int_max = RFX_G_TEMP_INT_MAX_PCT << 8;
 
-		atomic_set(&rfx_dev_temp_mc, temp_mc);
+		/* Smooth raw ADC thermistor quantization to prevent 1s OPP spikes */
+		filt_mc = (filt_mc > 0) ? ((filt_mc * 3 + temp_mc) / 4) : temp_mc;
+		atomic_set(&rfx_dev_temp_mc, filt_mc);
 		eff_mc = rfx_effective_temp_mc();
-
-		if (prev > 0 && eff_mc >= RFX_G_TEMP_PREBRAKE_MC &&
-		    temp_mc - prev >= RFX_G_TEMP_RISE_FAST_MC)
-			rise_trim = min(rise_trim + 2, 6);
-		else if (rise_trim > 0 && (prev <= 0 || temp_mc <= prev))
-			rise_trim = max(rise_trim - 1, 0);
 
 		if (eff_mc >= RFX_G_TEMP_CEIL_MC)
 			int_q8 += 256;
 		else if (eff_mc >= RFX_G_TEMP_TARGET_MC)
 			int_q8 += 96;
-		else if (eff_mc <= 41500)
+		else if (eff_mc <= 42500)
 			int_q8 -= 256;
 		else if (eff_mc <= RFX_G_TEMP_SOFT_MC)
 			int_q8 -= 64;
 
-		rfx_prev_temp_mc = temp_mc;
-		atomic_set(&rfx_temp_rise_trim, rise_trim);
+		rfx_prev_temp_mc = filt_mc;
+		atomic_set(&rfx_temp_rise_trim, 0);
 		atomic_set(&rfx_therm_int_q8, clamp(int_q8, 0, int_max));
 	} else {
 		rfx_prev_temp_mc = 0;
@@ -379,15 +374,15 @@ static void rfx_therm_poll_workfn(struct work_struct *work)
 	}
 
 	if (atomic_read(&rfx_active_policies) > 0)
-		schedule_delayed_work(&rfx_therm_work,
-				      msecs_to_jiffies(poll_ms));
+		queue_delayed_work(system_power_efficient_wq, &rfx_therm_work,
+				   msecs_to_jiffies(poll_ms));
 }
 
 static void rfx_therm_monitor_start(void)
 {
 	if (!atomic_read(&rfx_active_policies))
 		return;
-	mod_delayed_work(system_wq, &rfx_therm_work, 0);
+	mod_delayed_work(system_power_efficient_wq, &rfx_therm_work, 0);
 }
 
 static void rfx_therm_monitor_stop(void)
@@ -977,12 +972,12 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 	unsigned int int_pct = (unsigned int)(atomic_read(&rfx_therm_int_q8) >> 8);
 
 	if (p->is_little) {
-		unsigned int trim = min(12U * therm_p / 100U + (int_pct * 3U / 4U), 18U);
+		unsigned int trim = min(10U * therm_p / 100U + (int_pct * 3U / 4U), 14U);
 		unsigned int pct = RFX_G_LITTLE_CAP_PCT - trim;
 
 		return min(fceil, rfx_pct(fmax, pct));
 	} else if (p->is_prime) {
-		unsigned int trim = min(18U * therm_p / 100U + int_pct, 24U);
+		unsigned int trim = min(14U * therm_p / 100U + int_pct, 20U);
 		unsigned int pct = RFX_G_PRIME_CAP_PCT - trim;
 		unsigned int pcap = min(fceil, rfx_pct(fmax, pct));
 
@@ -994,7 +989,7 @@ static unsigned int rfx_effective_cap(struct rfx_policy *p, unsigned int fmax,
 		}
 		return pcap;
 	} else {
-		unsigned int trim = min(14U * therm_p / 100U + int_pct, 20U);
+		unsigned int trim = min(12U * therm_p / 100U + int_pct, 18U);
 		unsigned int pct = RFX_G_BIG_CAP_PCT - trim;
 
 		return min(fceil, rfx_pct(fmax, pct));
@@ -1198,8 +1193,8 @@ static unsigned int rfx_target_freq(struct rfx_policy *p, unsigned long util,
 		}
 
 		eff_cap = rfx_effective_cap(p, fmax, fceil, depth);
-		/* Quantize downward to OPP so resolve_freq cannot round > eff_cap */
-		if (pol->freq_table && eff_cap < fceil) {
+		/* Quantize downward to OPP below 98% so resolve_freq cannot round > eff_cap */
+		if (pol->freq_table && eff_cap < fceil && eff_cap < rfx_pct(fmax, 98)) {
 			int idx = cpufreq_frequency_table_target(pol, eff_cap,
 								 CPUFREQ_RELATION_H);
 
@@ -2935,20 +2930,20 @@ static void __init rfx_selfcheck(void)
 	atomic_set(&rfx_dev_temp_mc, RFX_G_TEMP_MAX_MC);
 	memset(&p, 0, sizeof(p));
 	p.thermal_energy_acc = RFX_G_THERMAL_ACC_MAX * 3 / 4;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 86));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 88));
 	p.is_prime = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 82));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 86));
 	p.is_prime = false;
 	p.is_little = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 88));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 90));
 	atomic_set(&rfx_therm_int_q8, RFX_G_TEMP_INT_MAX_PCT << 8);
 	p.is_little = false;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 80));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 82));
 	p.is_prime = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 76));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 80));
 	p.is_prime = false;
 	p.is_little = true;
-	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 84));
+	WARN_ON(rfx_effective_cap(&p, 2000, 2000, 0) != rfx_pct(2000, 86));
 	atomic_set(&rfx_therm_int_q8, 0);
 	atomic_set(&rfx_dev_temp_mc, 0);
 
