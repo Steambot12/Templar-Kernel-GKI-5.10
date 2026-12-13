@@ -1493,14 +1493,14 @@ static int uclamp_validate(struct task_struct *p,
 	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MIN) {
 		util_min = attr->sched_util_min;
 
-		if (util_min + 1 > SCHED_CAPACITY_SCALE + 1)
+		if ((unsigned int)(util_min + 1) > SCHED_CAPACITY_SCALE + 1)
 			return -EINVAL;
 	}
 
 	if (attr->sched_flags & SCHED_FLAG_UTIL_CLAMP_MAX) {
 		util_max = attr->sched_util_max;
 
-		if (util_max + 1 > SCHED_CAPACITY_SCALE + 1)
+		if ((unsigned int)(util_max + 1) > SCHED_CAPACITY_SCALE + 1)
 			return -EINVAL;
 	}
 
@@ -8064,7 +8064,7 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 	if (parent)
 		sched_online_group(tg, parent);
 
-	if (name && !strcmp(name, "top-app"))
+	if (css->parent == &root_task_group.css && name && !strcmp(name, "top-app"))
 		WRITE_ONCE(sched_top_app_tg, tg);
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
