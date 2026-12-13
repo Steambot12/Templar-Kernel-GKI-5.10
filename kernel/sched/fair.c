@@ -642,7 +642,8 @@ static inline bool task_is_bore_eligible(struct task_struct *p)
 	 * Demoting continuous render threads collapses their CFS weight,
 	 * causing background preemption spikes, missed VSYNCs, and frame stutters.
 	 */
-	if (uclamp_latency_sensitive(p) || uclamp_boosted(p) || task_nice(p) < 0)
+	if (uclamp_latency_sensitive(p) || uclamp_boosted(p) ||
+	    sched_task_is_top_app(p) || task_nice(p) < 0)
 		return false;
 
 	return true;
@@ -7621,11 +7622,17 @@ static int select_idle_cpu(struct task_struct *p, struct sched_domain *sd, int t
  */
 static inline bool sched_prefer_small_cpu(struct task_struct *p, int cpu)
 {
+	unsigned long max_cap;
+
 	if (!sched_energy_enabled())
 		return true;
 
-	return !uclamp_boosted(p) && !uclamp_latency_sensitive(p) &&
-	       READ_ONCE(cpu_rq(cpu)->rd->overutilized);
+	if (uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
+	    !READ_ONCE(cpu_rq(cpu)->rd->overutilized))
+		return false;
+
+	max_cap = cpu_rq(cpu)->rd->max_cpu_capacity;
+	return task_util_est(p) < (max_cap >> 2);
 }
 
 /*
@@ -7654,7 +7661,8 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	task_util = task_util_est(p);
 	util_min = uclamp_eff_value(p, UCLAMP_MIN);
 	util_max = uclamp_eff_value(p, UCLAMP_MAX);
-	fg_task = uclamp_boosted(p) || uclamp_latency_sensitive(p);
+	fg_task = uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
+		  sched_task_is_top_app(p);
 	prefer_prime = !prefer_small && fg_task &&
 		       (task_util >= prime_util_thresh ||
 			util_min >= big_cap_thresh);
@@ -7780,7 +7788,8 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 		if (sched_prefer_small_cpu(p, target) ||
 		    (sched_energy_enabled() &&
 		     READ_ONCE(cpu_rq(target)->rd->overutilized) &&
-		     (uclamp_boosted(p) || uclamp_latency_sensitive(p)) &&
+		     (uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
+		      sched_task_is_top_app(p)) &&
 		     ((capacity_orig_of(target) <=
 			(cpu_rq(target)->rd->max_cpu_capacity * 3) / 5 &&
 		       (task_util >= ((cpu_rq(target)->rd->max_cpu_capacity * 3) / 5) / 3 ||
@@ -8209,10 +8218,10 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 		min_pd_cap = min_cap;
 		active_boosted_ls = latency_sensitive &&
-				    (p_util >= (min_pd_cap >> 1) ||
+				    (p_util >= ((min_pd_cap * 3) / 4) ||
 				     (boosted && p_util_min >= (min_pd_cap >> 1)));
 		prefer_prime_ls = active_boosted_ls &&
-				  (p_util >= ((rd->max_cpu_capacity * 9) / 20) ||
+				  (p_util >= ((rd->max_cpu_capacity * 3) / 5) ||
 				   p_util_min >= ((rd->max_cpu_capacity * 3) / 5));
 
 		/*
