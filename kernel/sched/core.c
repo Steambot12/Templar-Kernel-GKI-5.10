@@ -958,7 +958,7 @@ unsigned int sysctl_sched_uclamp_util_max = SCHED_CAPACITY_SCALE;
  * during lockscreen playback. Runtime-tunable via
  * /proc/sys/kernel/sched_util_clamp_min_rt_default.
  */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = (SCHED_CAPACITY_SCALE * 3) / 16;
+unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE / 8;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
