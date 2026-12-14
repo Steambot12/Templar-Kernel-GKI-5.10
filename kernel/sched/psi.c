@@ -466,8 +466,9 @@ static void psi_avgs_work(struct work_struct *work)
 		group->avg_next_update = update_averages(group, now);
 
 	if (changed_states & PSI_STATE_RESCHEDULE) {
-		schedule_delayed_work(dwork, nsecs_to_jiffies(
-				group->avg_next_update - now) + 1);
+		queue_delayed_work(system_power_efficient_wq, dwork,
+				   nsecs_to_jiffies(
+					group->avg_next_update - now) + 1);
 	}
 
 	mutex_unlock(&group->avgs_lock);
@@ -692,8 +693,16 @@ out:
 static int psi_poll_worker(void *data)
 {
 	struct psi_group *group = (struct psi_group *)data;
+	struct sched_attr attr = {
+		.sched_policy	= SCHED_FIFO,
+		.sched_priority	= 1,
+#ifdef CONFIG_UCLAMP_TASK
+		.sched_flags	= SCHED_FLAG_UTIL_CLAMP_MIN,
+		.sched_util_min	= 0,
+#endif
+	};
 
-	sched_set_fifo_low(current);
+	WARN_ON_ONCE(sched_setattr_nocheck(current, &attr) != 0);
 
 	while (true) {
 		wait_event_interruptible(group->poll_wait,
@@ -818,7 +827,8 @@ static void psi_group_change(struct psi_group *group, int cpu,
 		psi_schedule_poll_work(group, 1, false);
 
 	if (wake_clock && !delayed_work_pending(&group->avgs_work))
-		schedule_delayed_work(&group->avgs_work, PSI_FREQ);
+		queue_delayed_work(system_power_efficient_wq, &group->avgs_work,
+				   PSI_FREQ);
 }
 
 static struct psi_group *iterate_groups(struct task_struct *task, void **iter)
