@@ -26,7 +26,7 @@
  * Per-device offenders go in the runtime sysfs 'wakelock_blocker' node.
  */
 #define LIST_WL_DEFAULT \
-	"DIAG_WS;RMNET_DFC;RMNET_SHS;rmnet_ctl;rmnet_ipa%d;" \
+	"DIAG_WS;RMNET_DFC;RMNET_SHS;rmnet_ctl;rmnet_ipa0;" \
 	"ccmni_md1;wlan_extscan_wl;wlan_pno_wl"
 /*
  * fpc_ttw_wl (fingerprint touch-to-wake) was added here to silence pocket
