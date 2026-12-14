@@ -529,7 +529,7 @@ static int teo_enable_device(struct cpuidle_driver *drv,
 	for (i = 0; i < INTERVALS; i++)
 		cpu_data->intervals[i] = U64_MAX;
 
-	WRITE_ONCE(cpu_data->util_threshold, arch_scale_cpu_capacity(dev->cpu) >> 1);
+	WRITE_ONCE(cpu_data->util_threshold, (arch_scale_cpu_capacity(dev->cpu) * 3) >> 2);
 
 	return 0;
 }
