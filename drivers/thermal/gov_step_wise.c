@@ -86,7 +86,9 @@ static unsigned long get_target_state(struct thermal_instance *instance,
 			 * lower state of the given thermal instance to pull the
 			 * temperature further down.
 			 */
-			next_target = clamp(cur_state - 1,
+			if (cur_state)
+				cur_state--;
+			next_target = clamp(cur_state,
 					    min(instance->lower + 1, instance->upper),
 					    instance->upper);
 		} else if (cur_state <= instance->lower) {
