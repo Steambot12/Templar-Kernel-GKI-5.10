@@ -1540,7 +1540,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	spin_lock_init(&ad->barrier_lock);
 	INIT_LIST_HEAD(&ad->barrier_queue);
 
-	timer_setup(&ad->update_timer, update_timer_callback, 0);
+	timer_setup(&ad->update_timer, update_timer_callback, TIMER_DEFERRABLE);
 
 	ad->queue = q;
 	blk_stat_enable_accounting(q);
