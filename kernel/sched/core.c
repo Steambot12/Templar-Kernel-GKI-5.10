@@ -2694,10 +2694,16 @@ static void ttwu_do_wakeup(struct rq *rq, struct task_struct *p, int wake_flags,
 #endif
 }
 
+#ifdef CONFIG_SMP
 void update_rq_avg_idle(struct rq *rq)
 {
-	u64 delta = rq_clock(rq) - rq->idle_stamp;
-	u64 max = 2*rq->max_idle_balance_cost;
+	u64 delta, max;
+
+	if (!rq->idle_stamp)
+		return;
+
+	delta = rq_clock(rq) - rq->idle_stamp;
+	max = 2 * rq->max_idle_balance_cost;
 
 	update_avg(&rq->avg_idle, delta);
 
@@ -2706,6 +2712,7 @@ void update_rq_avg_idle(struct rq *rq)
 
 	rq->idle_stamp = 0;
 }
+#endif
 
 static void
 ttwu_do_activate(struct rq *rq, struct task_struct *p, int wake_flags,
