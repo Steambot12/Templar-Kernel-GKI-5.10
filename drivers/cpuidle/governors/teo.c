@@ -442,9 +442,9 @@ static int teo_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 			 */
 			if (teo_time_ok(avg_ns))
 				duration_ns = avg_ns;
-			if (drv->states[idx].target_residency_ns > duration_ns)
+			if (drv->states[idx].target_residency_ns > avg_ns)
 				idx = teo_find_shallower_state(drv, dev, idx,
-							       duration_ns, false);
+							       avg_ns, false);
 		}
 	}
 
