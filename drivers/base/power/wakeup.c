@@ -35,12 +35,18 @@ suspend_state_t pm_suspend_target_state;
 #ifdef CONFIG_BOEFFLA_WL_BLOCKER
 #include "boeffla_wl_blocker.h"
 
-static struct {
+static union {
 	struct wl_search_buf hdr;
-	char buf[sizeof(";" LIST_WL_DEFAULT ";;")];
+	struct {
+		struct rcu_head rcu;
+		bool dynamic;
+		char buf[sizeof(";" LIST_WL_DEFAULT ";;")];
+	} init;
 } wl_search_initial = {
-	.hdr = { .dynamic = false },
-	.buf = ";" LIST_WL_DEFAULT ";;",
+	.init = {
+		.dynamic = false,
+		.buf = ";" LIST_WL_DEFAULT ";;",
+	},
 };
 
 struct wl_search_buf __rcu *wl_blocker_search = &wl_search_initial.hdr;

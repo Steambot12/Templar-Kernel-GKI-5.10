@@ -26,15 +26,14 @@
  * Per-device offenders go in the runtime sysfs 'wakelock_blocker' node.
  */
 /*
- * Do NOT add rmnet_ipa0 (or the IPA_* clients) here. rmnet_ipa0 is the
- * modem/IPA data netdev wakeup source (ipa_modem.c: IPA_NETDEV_NAME), not
- * an idle wakelock: blocking it stalls mobile data and leaves apps such as
- * Telegram stuck on "connecting". The earlier "%d" template only looked
- * harmless because it never matched the real name.
+ * Do NOT add modem/RmNet/IPA data-plane or packet-steering wakeup sources
+ * here (rmnet_ipa0, IPA_*, RMNET_DFC, RMNET_SHS, rmnet_ctl, ccmni_md1).
+ * Blocking them disrupts Qualcomm QMI flow control (DFC), Smart Hash
+ * Steering (SHS), QMAP control channels, and MediaTek cellular data paths,
+ * causing mobile data stalls ("connecting" / UDP game network freezes).
  */
 #define LIST_WL_DEFAULT \
-	"DIAG_WS;RMNET_DFC;RMNET_SHS;rmnet_ctl;" \
-	"ccmni_md1;wlan_extscan_wl;wlan_pno_wl"
+	"DIAG_WS;wlan_extscan_wl;wlan_pno_wl"
 /*
  * fpc_ttw_wl (fingerprint touch-to-wake) was added here to silence pocket
  * wakes, but it breaks the primary screen-off wake path on in-display
