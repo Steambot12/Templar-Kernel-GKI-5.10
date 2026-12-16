@@ -1871,8 +1871,10 @@ static bool rcu_gp_init(void)
 	 * when all CPUs are idle.
 	 */
 	preempt_disable();
+	rdp = this_cpu_ptr(&rcu_data);
+	note_gp_changes(rdp);
 	rcu_qs();
-	rcu_report_qs_rdp(this_cpu_ptr(&rcu_data));
+	rcu_report_qs_rdp(rdp);
 	preempt_enable();
 
 	return true;

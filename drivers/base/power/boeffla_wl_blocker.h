@@ -48,8 +48,6 @@
  * from strlen(LIST_WL_DEFAULT) is not a constant expression and capped any
  * replacement at the compiled default's length. */
 #define LENGTH_LIST_WL_DEFAULT			LENGTH_LIST_WL
-/* ";default;user;" -- three delimiters plus the terminator. */
-#define LENGTH_LIST_WL_SEARCH			(LENGTH_LIST_WL_DEFAULT + LENGTH_LIST_WL + 4)
 
 struct wl_search_buf {
 	struct rcu_head rcu;

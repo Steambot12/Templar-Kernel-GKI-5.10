@@ -118,11 +118,20 @@ static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribu
 
 	// store user configured wakelock list and rebuild search string
 	mutex_lock(&wl_blocker_lock);
-	memcpy(list_wl, buf, len);
-	list_wl[len] = '\0';
-	if (build_search_string(list_wl_default, list_wl)) {
-		mutex_unlock(&wl_blocker_lock);
-		return -ENOMEM;
+	{
+		char *tmp = kstrndup(buf, len, GFP_KERNEL);
+
+		if (!tmp) {
+			mutex_unlock(&wl_blocker_lock);
+			return -ENOMEM;
+		}
+		if (build_search_string(list_wl_default, tmp)) {
+			kfree(tmp);
+			mutex_unlock(&wl_blocker_lock);
+			return -ENOMEM;
+		}
+		memcpy(list_wl, tmp, len + 1);
+		kfree(tmp);
 	}
 	mutex_unlock(&wl_blocker_lock);
 
@@ -159,11 +168,20 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 
 	// store default, predefined wakelock list and rebuild search string
 	mutex_lock(&wl_blocker_lock);
-	memcpy(list_wl_default, buf, len);
-	list_wl_default[len] = '\0';
-	if (build_search_string(list_wl_default, list_wl)) {
-		mutex_unlock(&wl_blocker_lock);
-		return -ENOMEM;
+	{
+		char *tmp = kstrndup(buf, len, GFP_KERNEL);
+
+		if (!tmp) {
+			mutex_unlock(&wl_blocker_lock);
+			return -ENOMEM;
+		}
+		if (build_search_string(tmp, list_wl)) {
+			kfree(tmp);
+			mutex_unlock(&wl_blocker_lock);
+			return -ENOMEM;
+		}
+		memcpy(list_wl_default, tmp, len + 1);
+		kfree(tmp);
 	}
 	mutex_unlock(&wl_blocker_lock);
 

@@ -456,8 +456,9 @@ static int cpu_wakeup_latency_qos_release(struct inode *inode,
 	struct pm_qos_request *req = filp->private_data;
 
 	filp->private_data = NULL;
-	pm_qos_update_target(req->qos, &req->node, PM_QOS_REMOVE_REQ,
-			     PM_QOS_RESUME_LATENCY_NO_CONSTRAINT);
+	if (pm_qos_update_target(req->qos, &req->node, PM_QOS_REMOVE_REQ,
+				 PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) > 0)
+		wake_up_all_idle_cpus();
 	kfree(req);
 
 	return 0;
@@ -492,7 +493,8 @@ static ssize_t cpu_wakeup_latency_qos_write(struct file *filp,
 	if (value < 0)
 		return -EINVAL;
 
-	pm_qos_update_target(req->qos, &req->node, PM_QOS_UPDATE_REQ, value);
+	if (pm_qos_update_target(req->qos, &req->node, PM_QOS_UPDATE_REQ, value) > 0)
+		wake_up_all_idle_cpus();
 
 	return count;
 }
@@ -522,8 +524,7 @@ static int __init cpu_latency_qos_init(void)
 		       cpu_latency_qos_miscdev.name);
 
 #ifdef CONFIG_PM_QOS_CPU_SYSTEM_WAKEUP
-	ret = misc_register(&cpu_wakeup_latency_qos_miscdev);
-	if (ret < 0)
+	if (misc_register(&cpu_wakeup_latency_qos_miscdev) < 0)
 		pr_err("%s: %s setup failed\n", __func__,
 		       cpu_wakeup_latency_qos_miscdev.name);
 #endif

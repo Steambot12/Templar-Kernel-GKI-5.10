@@ -1728,12 +1728,6 @@ static void wake_nocb_gp_defer(struct rcu_data *rdp, int waketype,
 			mod_timer(&rdp->nocb_timer, jiffies + rcu_get_jiffies_lazy_flush());
 			WRITE_ONCE(rdp->nocb_defer_wakeup, waketype);
 		}
-	} else if (waketype == RCU_NOCB_WAKE_BYPASS) {
-		if (rdp->nocb_defer_wakeup < RCU_NOCB_WAKE_BYPASS ||
-		    rdp->nocb_defer_wakeup == RCU_NOCB_WAKE_LAZY) {
-			mod_timer(&rdp->nocb_timer, jiffies + 2);
-			WRITE_ONCE(rdp->nocb_defer_wakeup, waketype);
-		}
 	} else {
 		if (rdp->nocb_defer_wakeup < RCU_NOCB_WAKE)
 			mod_timer(&rdp->nocb_timer, jiffies + 1);
@@ -2477,7 +2471,7 @@ void __init rcu_init_nohz(void)
 	rcu_organize_nocb_kthreads();
 
 #ifdef CONFIG_RCU_LAZY
-	if (register_shrinker(&lazy_rcu_shrinker))
+	if (enable_rcu_lazy && register_shrinker(&lazy_rcu_shrinker))
 		pr_err("Failed to register lazy_rcu shrinker!\n");
 #endif
 }
