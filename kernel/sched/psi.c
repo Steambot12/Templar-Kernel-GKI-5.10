@@ -300,7 +300,7 @@ static void get_recent_times(struct psi_group *group, int cpu,
 	if (current_work() == &group->avgs_work.work) {
 		bool reschedule;
 
-		if (cpu == current_cpu)
+		if (cpu == current_cpu && group == &psi_system)
 			reschedule = tasks[NR_RUNNING] +
 				     tasks[NR_IOWAIT] +
 				     tasks[NR_MEMSTALL] > 1;

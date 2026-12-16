@@ -9,6 +9,7 @@
 #include "sched.h"
 #include "pelt.h"
 
+#include <linux/pm_qos.h>
 #include <trace/events/power.h>
 
 #include <trace/hooks/sched.h>
@@ -220,12 +221,15 @@ static void cpuidle_idle_call(bool stop_tick)
 		u64 max_latency_ns;
 
 		if (idle_should_enter_s2idle()) {
+			s32 wake_lat;
 
 			entered_state = call_cpuidle_s2idle(drv, dev);
 			if (entered_state > 0)
 				goto exit_idle;
 
-			max_latency_ns = U64_MAX;
+			wake_lat = cpu_wakeup_latency_qos_limit();
+			max_latency_ns = (wake_lat == PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) ?
+					 U64_MAX : (u64)wake_lat * NSEC_PER_USEC;
 		} else {
 			max_latency_ns = dev->forced_idle_latency_limit_ns;
 		}
@@ -233,7 +237,10 @@ static void cpuidle_idle_call(bool stop_tick)
 		tick_nohz_idle_stop_tick();
 
 		next_state = cpuidle_find_deepest_state(drv, dev, max_latency_ns);
-		call_cpuidle(drv, dev, next_state);
+		if (next_state < 0)
+			default_idle_call();
+		else
+			call_cpuidle(drv, dev, next_state);
 	} else if (drv->state_count > 1) {
 		/*
 		 * stop_tick is expected to be true by default by cpuidle

@@ -8433,17 +8433,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 							}
 						}
 					}
-				} else if (best_idle_cpu >= 0) {
-					if (exit_lat > min_exit_lat)
-						continue;
-					if (exit_lat == min_exit_lat) {
-						if (cpu_cap > target_cap)
-							continue;
-						if (cpu_cap == target_cap &&
-						    cpu != prev_cpu &&
-						    best_idle_cpu == prev_cpu)
-							continue;
-					}
 				}
 
 				min_exit_lat = exit_lat;
@@ -8477,10 +8466,6 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 						   cpu == prev_cpu) {
 						take_ls = true;
 					}
-				} else if (cur_cap < max_spare_cap_ls_cap ||
-					   (cur_cap == max_spare_cap_ls_cap &&
-					    spare_cap > max_spare_cap_ls)) {
-					take_ls = true;
 				}
 
 				if (take_ls) {
@@ -13020,8 +13005,14 @@ static void task_move_group_fair(struct task_struct *p)
 	detach_task_cfs_rq(p);
 	set_task_rq(p, task_cpu(p));
 
+#ifdef CONFIG_SMP
+	/* Tell se's cfs_rq has been changed -- migrated */
+	p->se.avg.last_update_time = 0;
+#endif
+	attach_task_cfs_rq(p);
+
 #ifdef CONFIG_SCHED_BORE
-	/* Clear stale background BORE demotion immediately on move to top-app */
+	/* Clear stale background BORE demotion after attaching to the new cfs_rq */
 	if (!task_is_bore_eligible(p) &&
 	    (p->se.burst_score || p->se.burst_penalty || p->se.curr_burst_penalty)) {
 		bool had_score = p->se.burst_score != 0;
@@ -13035,12 +13026,6 @@ static void task_move_group_fair(struct task_struct *p)
 			reweight_task_by_prio(p, effective_prio_bore(p));
 	}
 #endif
-
-#ifdef CONFIG_SMP
-	/* Tell se's cfs_rq has been changed -- migrated */
-	p->se.avg.last_update_time = 0;
-#endif
-	attach_task_cfs_rq(p);
 }
 
 static void task_change_group_fair(struct task_struct *p, int type)
