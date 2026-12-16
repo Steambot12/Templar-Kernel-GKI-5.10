@@ -176,14 +176,17 @@ static void enter_s2idle_proper(struct cpuidle_driver *drv,
  */
 int cpuidle_enter_s2idle(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 {
+	s32 wake_lat = cpu_wakeup_latency_qos_limit();
+	u64 max_lat_ns = (wake_lat == PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) ?
+			 U64_MAX : (u64)wake_lat * NSEC_PER_USEC;
 	int index;
 
 	/*
 	 * Find the deepest state with ->enter_s2idle present, which guarantees
 	 * that interrupts won't be enabled when it exits and allows the tick to
-	 * be frozen safely.
+	 * be frozen safely, while respecting any CPU system wakeup QoS limit.
 	 */
-	index = find_deepest_state(drv, dev, U64_MAX, 0, true);
+	index = find_deepest_state(drv, dev, max_lat_ns, 0, true);
 	if (index > 0) {
 		enter_s2idle_proper(drv, dev, index);
 		local_irq_enable();
