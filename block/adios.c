@@ -833,9 +833,12 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 		if (!rd->in_flight) {
 			u8 optype = adios_optype(req);
 
-			if (optype < ADIOS_OTHER)
+			if (optype < ADIOS_OTHER) {
 				rd->pred_lat = latency_model_predict(
 					&ad->latency_model[optype], rd->block_size);
+				if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
+					rd->pred_lat = ad->lat_model_latency_limit;
+			}
 		}
 	}
 
@@ -860,9 +863,12 @@ static void adios_merged_requests(struct request_queue *q, struct request *req,
 		if (!rd->in_flight) {
 			u8 optype = adios_optype(req);
 
-			if (optype < ADIOS_OTHER)
+			if (optype < ADIOS_OTHER) {
 				rd->pred_lat = latency_model_predict(
 					&ad->latency_model[optype], rd->block_size);
+				if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
+					rd->pred_lat = ad->lat_model_latency_limit;
+			}
 		}
 	}
 	remove_request(ad, next);

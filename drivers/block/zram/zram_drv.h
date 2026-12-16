@@ -139,5 +139,8 @@ struct zram {
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	struct dentry *debugfs_dir;
 #endif
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	atomic_t recompress_busy;
+#endif
 };
 #endif

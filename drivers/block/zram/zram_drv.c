@@ -735,7 +735,8 @@ static ssize_t writeback_store(struct device *dev,
 
 		if (zram_test_flag(zram, index, ZRAM_WB) ||
 				zram_test_flag(zram, index, ZRAM_SAME) ||
-				zram_test_flag(zram, index, ZRAM_UNDER_WB))
+				zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
+				zram_test_flag(zram, index, ZRAM_PP_SLOT))
 			goto next;
 
 		if (mode == IDLE_WRITEBACK &&
@@ -1162,6 +1163,21 @@ out:
  * fine for an opportunistic pass. Upgrade to a class-index compare if a newer
  * zsmalloc (zs_lookup_class_index) is ever backported.
  */
+static bool zram_pp_slot_unchanged(struct zram *zram, u32 index,
+				   unsigned long handle_old,
+				   unsigned int comp_len_old, u32 cur_prio)
+{
+	return zram_test_flag(zram, index, ZRAM_PP_SLOT) &&
+	       zram_allocated(zram, index) &&
+	       zram_get_handle(zram, index) == handle_old &&
+	       zram_get_obj_size(zram, index) == comp_len_old &&
+	       zram_get_priority(zram, index) == cur_prio &&
+	       !zram_test_flag(zram, index, ZRAM_WB) &&
+	       !zram_test_flag(zram, index, ZRAM_UNDER_WB) &&
+	       !zram_test_flag(zram, index, ZRAM_SAME) &&
+	       !zram_test_flag(zram, index, ZRAM_HUGE);
+}
+
 static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 			   void *comp_buf, void *best_buf, bool idle_only,
 			   u32 threshold, u32 prio_max)
@@ -1241,7 +1257,9 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 	zcomp_stream_put(zram->comps[cur_prio]);
 	if (ret) {
 		zram_slot_lock(zram, index);
-		zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+		if (zram_pp_slot_unchanged(zram, index, handle_old,
+					   comp_len_old, cur_prio))
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 		zram_slot_unlock(zram, index);
 		return ret;
 	}
@@ -1269,20 +1287,14 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 
 	if (!best_prio) {
 		zram_slot_lock(zram, index);
-		if (zram_test_flag(zram, index, ZRAM_PP_SLOT) &&
-		    zram_allocated(zram, index) &&
-		    zram_get_handle(zram, index) == handle_old &&
-		    zram_get_priority(zram, index) == cur_prio &&
-		    !zram_test_flag(zram, index, ZRAM_WB) &&
-		    !zram_test_flag(zram, index, ZRAM_UNDER_WB) &&
-		    !zram_test_flag(zram, index, ZRAM_SAME) &&
-		    !zram_test_flag(zram, index, ZRAM_HUGE)) {
+		if (zram_pp_slot_unchanged(zram, index, handle_old,
+					   comp_len_old, cur_prio)) {
 			if (tried_any) {
 				zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
 				zram_clear_flag(zram, index, ZRAM_IDLE);
 			}
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 		}
-		zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 		zram_slot_unlock(zram, index);
 		return 0;
 	}
@@ -1292,7 +1304,9 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 			__GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
 	if (!handle_new) {
 		zram_slot_lock(zram, index);
-		zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+		if (zram_pp_slot_unchanged(zram, index, handle_old,
+					   comp_len_old, cur_prio))
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 		zram_slot_unlock(zram, index);
 		return 0;
 	}
@@ -1302,7 +1316,9 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 	if (zram->limit_pages && alloced_pages > zram->limit_pages) {
 		zs_free(zram->mem_pool, handle_new);
 		zram_slot_lock(zram, index);
-		zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+		if (zram_pp_slot_unchanged(zram, index, handle_old,
+					   comp_len_old, cur_prio))
+			zram_clear_flag(zram, index, ZRAM_PP_SLOT);
 		zram_slot_unlock(zram, index);
 		return -ENOMEM;
 	}
@@ -1312,16 +1328,8 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 	zs_unmap_object(zram->mem_pool, handle_new);
 
 	zram_slot_lock(zram, index);
-	if (!zram_test_flag(zram, index, ZRAM_PP_SLOT) ||
-	    !zram_allocated(zram, index) ||
-	    zram_get_handle(zram, index) != handle_old ||
-	    zram_get_obj_size(zram, index) != comp_len_old ||
-	    zram_get_priority(zram, index) != cur_prio ||
-	    zram_test_flag(zram, index, ZRAM_WB) ||
-	    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
-	    zram_test_flag(zram, index, ZRAM_SAME) ||
-	    zram_test_flag(zram, index, ZRAM_HUGE)) {
-		zram_clear_flag(zram, index, ZRAM_PP_SLOT);
+	if (!zram_pp_slot_unchanged(zram, index, handle_old,
+				    comp_len_old, cur_prio)) {
 		zram_slot_unlock(zram, index);
 		zs_free(zram->mem_pool, handle_new);
 		return 0;
@@ -1381,6 +1389,11 @@ static ssize_t recompress_store(struct device *dev,
 		}
 	}
 
+	if (atomic_cmpxchg(&zram->recompress_busy, 0, 1)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	page = alloc_page(GFP_KERNEL);
 	comp_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
 	best_buf = kmalloc(PAGE_SIZE, GFP_KERNEL);
@@ -1390,7 +1403,7 @@ static ssize_t recompress_store(struct device *dev,
 		if (page)
 			__free_page(page);
 		ret = -ENOMEM;
-		goto out;
+		goto out_busy;
 	}
 
 	down_read(&zram->init_lock);
@@ -1400,7 +1413,7 @@ static ssize_t recompress_store(struct device *dev,
 		kfree(comp_buf);
 		__free_page(page);
 		ret = -EINVAL;
-		goto out;
+		goto out_busy;
 	}
 
 	nr_pages = zram->disksize >> PAGE_SHIFT;
@@ -1420,6 +1433,8 @@ static ssize_t recompress_store(struct device *dev,
 	kfree(best_buf);
 	kfree(comp_buf);
 	__free_page(page);
+out_busy:
+	atomic_set_release(&zram->recompress_busy, 0);
 out:
 	kfree(buffer);
 	return ret;

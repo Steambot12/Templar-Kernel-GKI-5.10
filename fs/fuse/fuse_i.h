@@ -1983,10 +1983,23 @@ static inline int fuse_bpf_run(struct bpf_prog *prog, struct fuse_bpf_args *fba)
 		err = finalize(&fa, args);				\
 		if (err)						\
 			fer.result = err;				\
-	} else if (initialized &&					\
-		   (fa.opcode & ~(FUSE_PREFILTER | FUSE_POSTFILTER)) == FUSE_READDIR && \
-		   fa.out_args[1].value) {				\
-		free_page((unsigned long)fa.out_args[1].value);		\
+	} else if (initialized) {					\
+		u32 _op = fa.opcode & ~(FUSE_PREFILTER | FUSE_POSTFILTER); \
+		if (_op == FUSE_READDIR && fa.out_args[1].value) {	\
+			free_page((unsigned long)fa.out_args[1].value);	\
+		} else if (_op == FUSE_LOOKUP && fa.out_args[1].value) { \
+			struct fuse_entry_bpf *_feb = container_of(	\
+				fa.out_args[1].value,			\
+				struct fuse_entry_bpf, out);		\
+			if (_feb->backing_file) {			\
+				fput(_feb->backing_file);		\
+				_feb->backing_file = NULL;		\
+			}						\
+			if (_feb->bpf_file) {				\
+				fput(_feb->bpf_file);			\
+				_feb->bpf_file = NULL;			\
+			}						\
+		}							\
 	}								\
 									\
 	fer;								\

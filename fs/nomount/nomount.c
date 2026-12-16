@@ -645,6 +645,8 @@ static inline const struct inode_operations *nm_get_real_iop(struct inode *dir)
     return ops ? ops->orig_iop : iop;
 }
 
+static const struct dentry_operations nm_nop_dops;
+
 static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *old_dentry,
                                struct inode *new_dir, struct dentry *new_dentry, unsigned int flags)
 {
@@ -661,17 +663,32 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
      * can retain a dangling d_op if its former parent is evicted and freed.
      */
     if (old_dir != new_dir) {
+        const struct dentry_operations *old_orig_sync = NULL;
+        const struct dentry_operations *new_orig_sync = NULL;
+        const struct dentry_operations *old_fake_sync = NULL;
+        const struct dentry_operations *new_fake_sync = NULL;
+
         rcu_read_lock();
-        struct nm_dir_ops *old_ops = nm_get_nm_iop(rcu_dereference(old_dir->i_op));
-        if (old_ops) {
-            const struct dentry_operations *orig_dops = nm_get_orig_dops(old_ops);
-            spin_lock(&old_dentry->d_lock);
-            if (old_dentry->d_op == &old_ops->fake_dops) {
-                old_dentry->d_op = orig_dops;
-                if (!orig_dops || !orig_dops->d_revalidate)
-                    old_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+        {
+            struct nm_dir_ops *old_ops = nm_get_nm_iop(rcu_dereference(old_dir->i_op));
+            if (old_ops) {
+                const struct dentry_operations *orig_dops = nm_get_orig_dops(old_ops);
+                spin_lock(&old_dentry->d_lock);
+                if (old_dentry->d_op == &old_ops->fake_dops) {
+                    if (orig_dops && orig_dops->d_revalidate) {
+                        WRITE_ONCE(old_dentry->d_op, orig_dops);
+                    } else if (orig_dops) {
+                        old_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+                        old_orig_sync = orig_dops;
+                        old_fake_sync = &old_ops->fake_dops;
+                    } else {
+                        old_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+                        smp_wmb();
+                        WRITE_ONCE(old_dentry->d_op, &nm_nop_dops);
+                    }
+                }
+                spin_unlock(&old_dentry->d_lock);
             }
-            spin_unlock(&old_dentry->d_lock);
         }
         if (flags & RENAME_EXCHANGE) {
             struct nm_dir_ops *new_ops = nm_get_nm_iop(rcu_dereference(new_dir->i_op));
@@ -679,14 +696,38 @@ static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *ol
                 const struct dentry_operations *orig_dops = nm_get_orig_dops(new_ops);
                 spin_lock(&new_dentry->d_lock);
                 if (new_dentry->d_op == &new_ops->fake_dops) {
-                    new_dentry->d_op = orig_dops;
-                    if (!orig_dops || !orig_dops->d_revalidate)
+                    if (orig_dops && orig_dops->d_revalidate) {
+                        WRITE_ONCE(new_dentry->d_op, orig_dops);
+                    } else if (orig_dops) {
                         new_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+                        new_orig_sync = orig_dops;
+                        new_fake_sync = &new_ops->fake_dops;
+                    } else {
+                        new_dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+                        smp_wmb();
+                        WRITE_ONCE(new_dentry->d_op, &nm_nop_dops);
+                    }
                 }
                 spin_unlock(&new_dentry->d_lock);
             }
         }
         rcu_read_unlock();
+
+        if (old_orig_sync || new_orig_sync) {
+            synchronize_rcu();
+            if (old_orig_sync) {
+                spin_lock(&old_dentry->d_lock);
+                if (old_dentry->d_op == old_fake_sync)
+                    WRITE_ONCE(old_dentry->d_op, old_orig_sync);
+                spin_unlock(&old_dentry->d_lock);
+            }
+            if (new_orig_sync) {
+                spin_lock(&new_dentry->d_lock);
+                if (new_dentry->d_op == new_fake_sync)
+                    WRITE_ONCE(new_dentry->d_op, new_orig_sync);
+                spin_unlock(&new_dentry->d_lock);
+            }
+        }
     }
 
     orig_iop = nm_get_real_iop(old_dir);
@@ -999,13 +1040,21 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     struct nm_inode_info *info = v_inode->i_private;
     struct iattr newattrs;
     struct inode *r_inode;
+    bool same_sb;
     int err;
 
     if (unlikely(!info)) return -EIO;
     if (!info->r_path.dentry) return 0;
 
-    err = mnt_want_write(info->r_path.mnt);
-    if (err) return err;
+    /* VFS already holds sb_start_write(v_inode->i_sb); avoid recursive freeze deadlock */
+    same_sb = (v_inode->i_sb == info->r_path.mnt->mnt_sb);
+    if (same_sb) {
+        if (__mnt_is_readonly(info->r_path.mnt))
+            return -EROFS;
+    } else {
+        err = mnt_want_write(info->r_path.mnt);
+        if (err) return err;
+    }
 
     newattrs = *attr;
     if (newattrs.ia_valid & ATTR_FILE) {
@@ -1020,7 +1069,8 @@ static int nm_setattr(IDMAP_ARG struct dentry *dentry, struct iattr *attr)
     inode_lock(r_inode);
     err = notify_change(IDMAP_CALL info->r_path.dentry, &newattrs, NULL);
     inode_unlock(r_inode);
-    mnt_drop_write(info->r_path.mnt);
+    if (!same_sb)
+        mnt_drop_write(info->r_path.mnt);
 
     if (likely(!err)) {
         if (newattrs.ia_valid & ATTR_SIZE) i_size_write(v_inode, i_size_read(r_inode));
@@ -1149,18 +1199,26 @@ static int nm_xattr_set(const struct xattr_handler *handler, IDMAP_ARG struct de
     if (nm_inode_is_virtual(inode)) {
         struct nm_inode_info *info = inode->i_private;
         const char *full_name;
+        bool same_sb;
         int err;
 
         if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
         if (sb_rdonly(d_backing_inode(info->r_path.dentry)->i_sb)) return -EROFS;
-        err = mnt_want_write(info->r_path.mnt);
-        if (err) return err;
+        same_sb = (inode->i_sb == info->r_path.mnt->mnt_sb);
+        if (same_sb) {
+            if (__mnt_is_readonly(info->r_path.mnt))
+                return -EROFS;
+        } else {
+            err = mnt_want_write(info->r_path.mnt);
+            if (err) return err;
+        }
         full_name = xattr_full_name(handler, name);
         if (buffer)
             err = vfs_setxattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name, buffer, size, flags);
         else
             err = vfs_removexattr(IDMAP_PATH(info->r_path) info->r_path.dentry, full_name);
-        mnt_drop_write(info->r_path.mnt);
+        if (!same_sb)
+            mnt_drop_write(info->r_path.mnt);
         return err;
     }
     return proxy->orig->set(proxy->orig, IDMAP_CALL dentry, inode, name, buffer, size, flags);
@@ -1266,22 +1324,56 @@ static int nm_d_revalidate_common(struct inode *parent_inode, const struct qstr 
 
 static int nm_d_weak_revalidate(struct dentry *dentry, unsigned int flags)
 {
+    struct dentry *parent;
+    struct name_snapshot name;
+    int ret;
+
     if (flags & LOOKUP_RCU)
         return -ECHILD;
-    return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags, true);
+    parent = dget_parent(dentry);
+    take_dentry_name_snapshot(&name, dentry);
+    ret = nm_d_revalidate_common(d_inode(parent), &name.name, dentry, flags, true);
+    release_dentry_name_snapshot(&name);
+    dput(parent);
+    return ret;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
 static int nm_d_revalidate(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags) {
     return nm_d_revalidate_common(parent_inode, name, dentry, flags, false);
 }
+static int nm_nop_d_revalidate(struct inode *parent_inode, const struct qstr *name, struct dentry *dentry, unsigned int flags) {
+    return 1;
+}
 #else
 static int nm_d_revalidate(struct dentry *dentry, unsigned int flags) {
+    struct dentry *parent;
+    struct name_snapshot name;
+    int ret;
+
     if (flags & LOOKUP_RCU)
         return -ECHILD;
-    return nm_d_revalidate_common(d_inode(READ_ONCE(dentry->d_parent)), &dentry->d_name, dentry, flags, false);
+    parent = dget_parent(dentry);
+    take_dentry_name_snapshot(&name, dentry);
+    ret = nm_d_revalidate_common(d_inode(parent), &name.name, dentry, flags, false);
+    release_dentry_name_snapshot(&name);
+    dput(parent);
+    return ret;
+}
+static int nm_nop_d_revalidate(struct dentry *dentry, unsigned int flags) {
+    return 1;
 }
 #endif
+
+static int nm_nop_d_weak_revalidate(struct dentry *dentry, unsigned int flags)
+{
+    return 1;
+}
+
+static const struct dentry_operations nm_nop_dops = {
+    .d_revalidate = nm_nop_d_revalidate,
+    .d_weak_revalidate = nm_nop_d_weak_revalidate,
+};
 
 static const struct dentry_operations nm_dops = {
     .d_revalidate = nm_d_revalidate,
@@ -1530,7 +1622,8 @@ static void nm_hijack_dentry_ops(struct inode *dir, struct dentry *dentry, bool 
     rcu_read_unlock();
 }
 
-static void nm_clear_dentry_dop_locked(struct dentry *dentry)
+static void nm_clear_dentry_dop_locked(struct dentry *dentry, bool phase2,
+                                       bool *need_rcu_sync)
 {
     const struct dentry_operations *dop = dentry->d_op;
     const struct dentry_operations *orig = NULL;
@@ -1539,46 +1632,75 @@ static void nm_clear_dentry_dop_locked(struct dentry *dentry)
         if (dop != &nm_dops)
             orig = nm_get_orig_dops(container_of(dop, struct nm_dir_ops, fake_dops));
         if (orig) {
-            dentry->d_op = orig;
-            if (!orig->d_revalidate)
+            if (orig->d_revalidate || phase2) {
+                WRITE_ONCE(dentry->d_op, orig);
+            } else {
                 dentry->d_flags &= ~DCACHE_OP_REVALIDATE;
+                if (need_rcu_sync)
+                    *need_rcu_sync = true;
+            }
         } else {
-            dentry->d_op = NULL;
             dentry->d_flags &= ~(DCACHE_OP_REVALIDATE | DCACHE_OP_WEAK_REVALIDATE |
                                  DCACHE_OP_DELETE | DCACHE_OP_PRUNE |
                                  DCACHE_OP_HASH | DCACHE_OP_COMPARE | DCACHE_OP_REAL | DCACHE_DONTCACHE);
+            smp_wmb();
+            WRITE_ONCE(dentry->d_op, &nm_nop_dops);
         }
     }
 }
 
-static void nm_clear_dops_sb(struct super_block *sb)
+static void nm_clear_dops_sb_pass(struct super_block *sb, bool phase2,
+                                  bool *need_rcu_sync)
 {
     struct inode *inode;
     struct dentry *dentry, *child;
-    spin_lock(&sb->s_inode_list_lock);
-    list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
-        bool is_virtual = nm_inode_is_virtual(inode);
-        spin_lock(&inode->i_lock);
-        for_each_alias(dentry, inode) {
-            /* Use trylock to avoid VFS d_lock -> i_lock AB-BA inversion */
-            if (!spin_trylock(&dentry->d_lock))
-                continue;
-            nm_clear_dentry_dop_locked(dentry);
-            if (S_ISDIR(inode->i_mode)) {
-                list_for_each_entry(child, &dentry->d_subdirs, d_child) {
-                    if (!spin_trylock(&child->d_lock))
-                        continue;
-                    nm_clear_dentry_dop_locked(child);
-                    spin_unlock(&child->d_lock);
+    bool retry;
+    int attempts = 0;
+
+    do {
+        retry = false;
+        spin_lock(&sb->s_inode_list_lock);
+        list_for_each_entry(inode, &sb->s_inodes, i_sb_list) {
+            bool is_virtual = nm_inode_is_virtual(inode);
+            spin_lock(&inode->i_lock);
+            for_each_alias(dentry, inode) {
+                /* Use trylock to avoid VFS d_lock -> i_lock AB-BA inversion */
+                if (!spin_trylock(&dentry->d_lock)) {
+                    retry = true;
+                    continue;
                 }
+                nm_clear_dentry_dop_locked(dentry, phase2, need_rcu_sync);
+                if (S_ISDIR(inode->i_mode)) {
+                    list_for_each_entry(child, &dentry->d_subdirs, d_child) {
+                        if (!spin_trylock(&child->d_lock)) {
+                            retry = true;
+                            continue;
+                        }
+                        nm_clear_dentry_dop_locked(child, phase2, need_rcu_sync);
+                        spin_unlock(&child->d_lock);
+                    }
+                }
+                if (!phase2 && is_virtual)
+                    __d_drop(dentry);
+                spin_unlock(&dentry->d_lock);
             }
-            if (is_virtual)
-                __d_drop(dentry);
-            spin_unlock(&dentry->d_lock);
+            spin_unlock(&inode->i_lock);
         }
-        spin_unlock(&inode->i_lock);
+        spin_unlock(&sb->s_inode_list_lock);
+        if (retry)
+            cond_resched();
+    } while (retry && ++attempts < 64);
+}
+
+static void nm_clear_dops_sb(struct super_block *sb)
+{
+    bool need_rcu_sync = false;
+
+    nm_clear_dops_sb_pass(sb, false, &need_rcu_sync);
+    if (need_rcu_sync) {
+        synchronize_rcu();
+        nm_clear_dops_sb_pass(sb, true, NULL);
     }
-    spin_unlock(&sb->s_inode_list_lock);
 }
 
 static void nm_sop_rcu_free(struct rcu_head *head)

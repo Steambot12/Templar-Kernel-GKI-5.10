@@ -225,29 +225,41 @@ int fuse_create_open_backing(
 {
 	struct fuse_inode *dir_fuse_inode = get_fuse_inode(dir);
 	struct fuse_dentry *fuse_entry = get_fuse_dentry(entry);
-	struct fuse_dentry *dir_fuse_dentry = get_fuse_dentry(entry->d_parent);
+	struct path dir_backing_path = {};
 	struct dentry *backing_dentry = NULL;
 	struct inode *inode = NULL;
-	struct dentry *newent;
+	struct dentry *newent = NULL;
 	int err = 0;
 	const struct fuse_create_in *fci = fa->in_args[0].value;
 	struct inode *d_inode = entry->d_inode;
 	u64 target_nodeid = 0;
 
-	if (!dir_fuse_inode || !dir_fuse_dentry)
+	if (!dir_fuse_inode || !dir_fuse_inode->backing_inode || !fuse_entry)
 		return -EIO;
+
+	get_fuse_backing_path(entry->d_parent, &dir_backing_path);
+	if (!dir_backing_path.dentry)
+		return -EIO;
+
+	err = mnt_want_write(dir_backing_path.mnt);
+	if (err)
+		goto out_dir;
 
 	inode_lock_nested(dir_fuse_inode->backing_inode, I_MUTEX_PARENT);
 	backing_dentry = lookup_one_len(fa->in_args[1].value,
-					dir_fuse_dentry->backing_path.dentry,
+					dir_backing_path.dentry,
 					strlen(fa->in_args[1].value));
 	if (IS_ERR(backing_dentry)) {
 		inode_unlock(dir_fuse_inode->backing_inode);
-		return PTR_ERR(backing_dentry);
+		mnt_drop_write(dir_backing_path.mnt);
+		err = PTR_ERR(backing_dentry);
+		backing_dentry = NULL;
+		goto out_dir;
 	}
 
 	if (d_really_is_positive(backing_dentry)) {
 		inode_unlock(dir_fuse_inode->backing_inode);
+		mnt_drop_write(dir_backing_path.mnt);
 		err = -EIO;
 		goto out;
 	}
@@ -255,13 +267,14 @@ int fuse_create_open_backing(
 	err = vfs_create(dir_fuse_inode->backing_inode, backing_dentry,
 			 fci->mode, true);
 	inode_unlock(dir_fuse_inode->backing_inode);
+	mnt_drop_write(dir_backing_path.mnt);
 	if (err)
 		goto out;
 
 	if (fuse_entry->backing_path.dentry)
 		path_put(&fuse_entry->backing_path);
 	fuse_entry->backing_path = (struct path) {
-		.mnt = dir_fuse_dentry->backing_path.mnt,
+		.mnt = dir_backing_path.mnt,
 		.dentry = backing_dentry,
 	};
 	path_get(&fuse_entry->backing_path);
@@ -284,6 +297,7 @@ int fuse_create_open_backing(
 	newent = d_splice_alias(inode, entry);
 	if (IS_ERR(newent)) {
 		err = PTR_ERR(newent);
+		newent = NULL;
 		goto out;
 	}
 
@@ -292,8 +306,11 @@ int fuse_create_open_backing(
 	err = finish_open(file, entry, fuse_open_file_backing);
 
 out:
+	dput(newent);
 	iput(inode);
 	dput(backing_dentry);
+out_dir:
+	path_put(&dir_backing_path);
 	return err;
 }
 
@@ -1361,9 +1378,14 @@ struct dentry *fuse_lookup_finalize(struct fuse_bpf_args *fa, struct inode *dir,
 		target_nodeid = get_fuse_inode(entry_inode)->nodeid;
 
 	backing_inode = backing_entry->d_inode;
-	if (backing_inode)
+	if (backing_inode) {
 		inode = fuse_iget_backing(dir->i_sb, target_nodeid,
 					  backing_inode);
+		if (!inode) {
+			ret = ERR_PTR(-ENOMEM);
+			goto out;
+		}
+	}
 
 	error = inode ?
 		fuse_handle_bpf_prog(feb, dir, &get_fuse_inode(inode)->bpf) :
@@ -1490,9 +1512,15 @@ int fuse_mknod_backing(
 	struct inode *inode = NULL;
 
 	//TODO Actually deal with changing the backing entry in mknod
+	if (!backing_inode)
+		return -EIO;
 	get_fuse_backing_path(entry, &backing_path);
 	if (!backing_path.dentry)
 		return -EBADF;
+
+	err = mnt_want_write(backing_path.mnt);
+	if (err)
+		goto out;
 
 	inode_lock_nested(backing_inode, I_MUTEX_PARENT);
 	mode = fmi->mode;
@@ -1501,6 +1529,7 @@ int fuse_mknod_backing(
 	err = vfs_mknod(backing_inode, backing_path.dentry,
 			mode, new_decode_dev(fmi->rdev));
 	inode_unlock(backing_inode);
+	mnt_drop_write(backing_path.mnt);
 	if (err)
 		goto out;
 	if (d_really_is_negative(backing_path.dentry) ||
@@ -1567,9 +1596,17 @@ int fuse_mkdir_backing(
 	struct inode *inode = NULL;
 
 	//TODO Actually deal with changing the backing entry in mkdir
+	if (!dir_backing_inode)
+		return -EIO;
 	get_fuse_backing_path(entry, &backing_path);
 	if (!backing_path.dentry)
 		return -EBADF;
+
+	err = mnt_want_write(backing_path.mnt);
+	if (err) {
+		path_put(&backing_path);
+		return err;
+	}
 
 	inode_lock_nested(dir_backing_inode, I_MUTEX_PARENT);
 	mode = fmi->mode;
@@ -1583,13 +1620,25 @@ int fuse_mkdir_backing(
 		struct dentry *d = lookup_one_len(entry->d_name.name,
 					backing_path.dentry->d_parent,
 					entry->d_name.len);
+		struct fuse_dentry *fuse_entry = get_fuse_dentry(entry);
 
 		if (IS_ERR(d)) {
 			err = PTR_ERR(d);
 			goto out;
 		}
+		if (d_really_is_negative(d)) {
+			dput(d);
+			err = -EINVAL;
+			goto out;
+		}
 		dput(backing_path.dentry);
 		backing_path.dentry = d;
+		if (fuse_entry) {
+			if (fuse_entry->backing_path.dentry)
+				path_put(&fuse_entry->backing_path);
+			fuse_entry->backing_path = backing_path;
+			path_get(&fuse_entry->backing_path);
+		}
 	}
 	inode = fuse_iget_backing(dir_inode->i_sb, 0,
 				  backing_path.dentry->d_inode);
@@ -1604,6 +1653,7 @@ int fuse_mkdir_backing(
 	get_fuse_dentry(entry)->bpf = NULL;
 out:
 	inode_unlock(dir_backing_inode);
+	mnt_drop_write(backing_path.mnt);
 	path_put(&backing_path);
 	return err;
 }
@@ -1647,12 +1697,19 @@ int fuse_rmdir_backing(
 		return -EBADF;
 
 	/* TODO Not sure if we should reverify like overlayfs, or get inode from d_parent */
+	err = mnt_want_write(backing_path.mnt);
+	if (err) {
+		path_put(&backing_path);
+		return err;
+	}
+
 	backing_parent_dentry = dget_parent(backing_path.dentry);
 	backing_inode = d_inode(backing_parent_dentry);
 
 	inode_lock_nested(backing_inode, I_MUTEX_PARENT);
 	err = vfs_rmdir(backing_inode, backing_path.dentry);
 	inode_unlock(backing_inode);
+	mnt_drop_write(backing_path.mnt);
 
 	dput(backing_parent_dentry);
 	if (!err)
@@ -1702,6 +1759,9 @@ static int fuse_rename_backing_common(
 		err = -EXDEV;
 		goto put_new_path;
 	}
+	err = mnt_want_write(old_backing_path.mnt);
+	if (err)
+		goto put_new_path;
 	old_backing_dentry = old_backing_path.dentry;
 	new_backing_dentry = new_backing_path.dentry;
 	old_backing_dir_dentry = dget_parent(old_backing_dentry);
@@ -1722,14 +1782,16 @@ static int fuse_rename_backing_common(
 			 NULL, flags);
 	if (err)
 		goto unlock;
-	if (target_inode)
+	if (target_inode && get_fuse_inode(target_inode)->backing_inode)
 		fsstack_copy_attr_all(target_inode,
 				get_fuse_inode(target_inode)->backing_inode);
-	fsstack_copy_attr_all(d_inode(oldent), d_inode(old_backing_dentry));
+	if (d_inode(oldent) && d_inode(old_backing_dentry))
+		fsstack_copy_attr_all(d_inode(oldent), d_inode(old_backing_dentry));
 unlock:
 	unlock_rename(old_backing_dir_dentry, new_backing_dir_dentry);
 	dput(new_backing_dir_dentry);
 	dput(old_backing_dir_dentry);
+	mnt_drop_write(old_backing_path.mnt);
 put_new_path:
 	path_put(&new_backing_path);
 put_old_path:
@@ -1861,12 +1923,19 @@ int fuse_unlink_backing(
 		return -EBADF;
 
 	/* TODO Not sure if we should reverify like overlayfs, or get inode from d_parent */
+	err = mnt_want_write(backing_path.mnt);
+	if (err) {
+		path_put(&backing_path);
+		return err;
+	}
+
 	backing_parent_dentry = dget_parent(backing_path.dentry);
 	backing_inode = d_inode(backing_parent_dentry);
 
 	inode_lock_nested(backing_inode, I_MUTEX_PARENT);
 	err = vfs_unlink(backing_inode, backing_path.dentry, NULL);
 	inode_unlock(backing_inode);
+	mnt_drop_write(backing_path.mnt);
 
 	dput(backing_parent_dentry);
 	if (!err)
@@ -1923,12 +1992,19 @@ int fuse_link_backing(struct fuse_bpf_args *fa, struct dentry *entry,
 		goto err_dst_path;
 	}
 
+	err = mnt_want_write(backing_new_path.mnt);
+	if (err) {
+		path_put(&backing_new_path);
+		goto err_dst_path;
+	}
+
 	backing_dir_dentry = dget_parent(backing_new_path.dentry);
 	backing_dir_inode = d_inode(backing_dir_dentry);
 
 	inode_lock_nested(backing_dir_inode, I_MUTEX_PARENT);
 	err = vfs_link(backing_old_path.dentry, backing_dir_inode, backing_new_path.dentry, NULL);
 	inode_unlock(backing_dir_inode);
+	mnt_drop_write(backing_new_path.mnt);
 	if (err)
 		goto out;
 
@@ -2342,13 +2418,20 @@ int fuse_symlink_backing(
 	struct inode *inode = NULL;
 
 	//TODO Actually deal with changing the backing entry in symlink
+	if (!backing_inode)
+		return -EIO;
 	get_fuse_backing_path(entry, &backing_path);
 	if (!backing_path.dentry)
 		return -EBADF;
 
+	err = mnt_want_write(backing_path.mnt);
+	if (err)
+		goto out;
+
 	inode_lock_nested(backing_inode, I_MUTEX_PARENT);
 	err = vfs_symlink(backing_inode, backing_path.dentry, link);
 	inode_unlock(backing_inode);
+	mnt_drop_write(backing_path.mnt);
 	if (err)
 		goto out;
 	if (d_really_is_negative(backing_path.dentry) ||

@@ -58,6 +58,11 @@ struct ssg_request_info {
 	unsigned int data_size;
 };
 
+struct ssg_hctx_data {
+	struct ssg_request_info *rq_info;
+	unsigned int rq_info_size;
+};
+
 struct ssg_data {
 	struct request_queue *queue;
 
@@ -90,12 +95,6 @@ struct ssg_data {
 	int max_async_write_rqs;
 	unsigned int tgroup_shallow_depth;	/* thread group shallow depth for each tag map */
 	unsigned int async_write_shallow_depth;	/* async write shallow depth for each tag map */
-
-	/*
-	 * I/O context information for each request
-	 */
-	struct ssg_request_info *rq_info;
-	unsigned int rq_info_size;
 
 	spinlock_t lock;
 	spinlock_t zone_lock;
@@ -140,19 +139,22 @@ static inline void ssg_del_rq_rb(struct ssg_data *ssg, struct request *rq)
 static inline struct ssg_request_info *ssg_rq_info(struct ssg_data *ssg,
 		struct request *rq)
 {
-	if (unlikely(!ssg->rq_info))
+	struct ssg_hctx_data *shd;
+
+	if (unlikely(!rq || !rq->mq_hctx))
 		return NULL;
 
-	if (unlikely(!rq))
+	shd = rq->mq_hctx->sched_data;
+	if (unlikely(!shd || !shd->rq_info))
 		return NULL;
 
 	if (unlikely(rq->internal_tag < 0))
 		return NULL;
 
-	if (unlikely(rq->internal_tag >= ssg->rq_info_size))
+	if (unlikely(rq->internal_tag >= shd->rq_info_size))
 		return NULL;
 
-	return &ssg->rq_info[rq->internal_tag];
+	return &shd->rq_info[rq->internal_tag];
 }
 
 static inline void set_thread_group_info(struct ssg_request_info *rqi)
@@ -477,23 +479,26 @@ static void ssg_depth_updated(struct blk_mq_hw_ctx *hctx)
 	struct request_queue *q = hctx->queue;
 	struct ssg_data *ssg = q->elevator->elevator_data;
 	struct blk_mq_tags *tags = hctx->sched_tags;
+	struct ssg_hctx_data *shd = hctx->sched_data;
 	unsigned int depth = tags->bitmap_tags->sb.depth;
-	unsigned int alloc_depth = max_t(unsigned int, depth, q->nr_requests);
+	unsigned int alloc_depth = max_t(unsigned int, tags->nr_tags,
+					 max_t(unsigned int, depth, q->nr_requests));
 
 	ssg->congestion_threshold_rqs = depth * congestion_threshold / 100U;
 
-	if (alloc_depth > ssg->rq_info_size) {
-		struct ssg_request_info *old_info = ssg->rq_info;
-		struct ssg_request_info *new_info = kcalloc(alloc_depth,
-				sizeof(struct ssg_request_info), GFP_KERNEL);
+	if (shd && alloc_depth > shd->rq_info_size) {
+		struct ssg_request_info *old_info = shd->rq_info;
+		struct ssg_request_info *new_info = kcalloc_node(alloc_depth,
+				sizeof(struct ssg_request_info), GFP_KERNEL,
+				hctx->numa_node);
 
 		if (new_info) {
 			if (old_info)
 				memcpy(new_info, old_info,
-				       ssg->rq_info_size * sizeof(*new_info));
-			WRITE_ONCE(ssg->rq_info, new_info);
+				       shd->rq_info_size * sizeof(*new_info));
+			WRITE_ONCE(shd->rq_info, new_info);
 			smp_wmb();
-			WRITE_ONCE(ssg->rq_info_size, alloc_depth);
+			WRITE_ONCE(shd->rq_info_size, alloc_depth);
 			kfree(old_info);
 		}
 	}
@@ -525,22 +530,27 @@ static unsigned int ssg_async_write_shallow_depth(unsigned int op,
 
 static unsigned int ssg_tgroup_shallow_depth(struct blk_mq_alloc_data *data)
 {
-	struct ssg_data *ssg = data->q->elevator->elevator_data;
+	struct request_queue *q = data->q;
+	struct ssg_data *ssg = q->elevator->elevator_data;
 	pid_t tgid = task_tgid_nr(current->group_leader);
-	unsigned int nr_requests = ssg->rq_info_size;
+	struct blk_mq_hw_ctx *hctx;
 	int tgroup_rqs = 0;
-	unsigned int i;
-
-	if (unlikely(!ssg->rq_info))
-		return 0;
+	unsigned int hctx_idx, i;
 
 	if (!tgid)
 		return 0;
 
-	/* ponytail: O(n) scan on every congested allocation, per-tgid counter would be faster */
-	for (i = 0; i < nr_requests; i++)
-		if (tgid == ssg->rq_info[i].tgid)
-			tgroup_rqs++;
+	/* Scan per-hctx request info tables; internal_tag is scoped per hctx */
+	queue_for_each_hw_ctx(q, hctx, hctx_idx) {
+		struct ssg_hctx_data *shd = hctx->sched_data;
+
+		if (unlikely(!shd || !shd->rq_info))
+			continue;
+
+		for (i = 0; i < shd->rq_info_size; i++)
+			if (tgid == READ_ONCE(shd->rq_info[i].tgid))
+				tgroup_rqs++;
+	}
 
 	if (tgroup_rqs < ssg->max_tgroup_rqs)
 		return 0;
@@ -571,11 +581,39 @@ static int ssg_init_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
 {
 	struct ssg_data *ssg = hctx->queue->elevator->elevator_data;
 	struct blk_mq_tags *tags = hctx->sched_tags;
+	struct ssg_hctx_data *shd;
+	unsigned int depth;
+
+	shd = kzalloc_node(sizeof(*shd), GFP_KERNEL, hctx->numa_node);
+	if (!shd)
+		return -ENOMEM;
+
+	depth = max_t(unsigned int, tags->nr_tags, hctx->queue->nr_requests);
+	shd->rq_info = kcalloc_node(depth, sizeof(struct ssg_request_info),
+			GFP_KERNEL, hctx->numa_node);
+	if (ZERO_OR_NULL_PTR(shd->rq_info)) {
+		shd->rq_info = NULL;
+		shd->rq_info_size = 0;
+	} else {
+		shd->rq_info_size = depth;
+	}
+	hctx->sched_data = shd;
 
 	ssg_set_shallow_depth(ssg, tags);
 	sbitmap_queue_min_shallow_depth(tags->bitmap_tags, 1);
 
 	return 0;
+}
+
+static void ssg_exit_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
+{
+	struct ssg_hctx_data *shd = hctx->sched_data;
+
+	if (shd) {
+		kfree(shd->rq_info);
+		kfree(shd);
+		hctx->sched_data = NULL;
+	}
 }
 
 static void ssg_exit_queue(struct elevator_queue *e)
@@ -587,7 +625,6 @@ static void ssg_exit_queue(struct elevator_queue *e)
 	BUG_ON(!list_empty(&ssg->fifo_list[READ]));
 	BUG_ON(!list_empty(&ssg->fifo_list[WRITE]));
 
-	kfree(ssg->rq_info);
 	kfree(ssg);
 
 	blk_sec_stats_account_exit(e);
@@ -627,12 +664,6 @@ static int ssg_init_queue(struct request_queue *q, struct elevator_type *e)
     
     ssg->congestion_threshold_rqs = q->nr_requests * congestion_threshold / 100U;
     ssg->max_async_write_rqs = MAX_ASYNC_WRITE_RQS;
-    
-    ssg->rq_info = kcalloc(q->nr_requests, sizeof(struct ssg_request_info),
-            GFP_KERNEL);
-    ssg->rq_info_size = ssg->rq_info ? q->nr_requests : 0;
-    if (ZERO_OR_NULL_PTR(ssg->rq_info))
-        ssg->rq_info = NULL;
 
     spin_lock_init(&ssg->lock);
     spin_lock_init(&ssg->zone_lock);
@@ -1044,6 +1075,7 @@ static struct elevator_type ssg_iosched = {
 		.limit_depth = ssg_limit_depth,
 		.depth_updated = ssg_depth_updated,
 		.init_hctx = ssg_init_hctx,
+		.exit_hctx = ssg_exit_hctx,
 		.init_sched = ssg_init_queue,
 		.exit_sched = ssg_exit_queue,
 	},

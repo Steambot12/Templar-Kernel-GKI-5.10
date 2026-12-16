@@ -3389,10 +3389,10 @@ static inline void __user *futex_task_robust_list(struct task_struct *p, bool co
 	return p->robust_list;
 }
 
-static void __user *futex_get_robust_list_common(int pid, bool compat)
+static int futex_get_robust_list_common(int pid, bool compat,
+					void __user **head_out)
 {
 	struct task_struct *p = current;
-	void __user *head;
 	int ret;
 
 	rcu_read_lock();
@@ -3400,7 +3400,7 @@ static void __user *futex_get_robust_list_common(int pid, bool compat)
 		p = find_task_by_vpid(pid);
 		if (!p) {
 			rcu_read_unlock();
-			return (void __user *)ERR_PTR(-ESRCH);
+			return -ESRCH;
 		}
 	}
 	get_task_struct(p);
@@ -3418,18 +3418,14 @@ static void __user *futex_get_robust_list_common(int pid, bool compat)
 	if (!ptrace_may_access(p, PTRACE_MODE_READ_REALCREDS))
 		goto err_unlock;
 
-	head = futex_task_robust_list(p, compat);
-
-	up_read(&p->signal->exec_update_lock);
-	put_task_struct(p);
-
-	return head;
+	*head_out = futex_task_robust_list(p, compat);
+	ret = 0;
 
 err_unlock:
 	up_read(&p->signal->exec_update_lock);
 err_put:
 	put_task_struct(p);
-	return (void __user *)ERR_PTR(ret);
+	return ret;
 }
 
 /**
@@ -3442,18 +3438,19 @@ SYSCALL_DEFINE3(get_robust_list, int, pid,
 		struct robust_list_head __user * __user *, head_ptr,
 		size_t __user *, len_ptr)
 {
-	struct robust_list_head __user *head;
+	void __user *head;
+	int ret;
 
 	if (!futex_cmpxchg_enabled)
 		return -ENOSYS;
 
-	head = futex_get_robust_list_common(pid, false);
-	if (IS_ERR(head))
-		return PTR_ERR(head);
+	ret = futex_get_robust_list_common(pid, false, &head);
+	if (ret)
+		return ret;
 
-	if (put_user(sizeof(*head), len_ptr))
+	if (put_user(sizeof(struct robust_list_head), len_ptr))
 		return -EFAULT;
-	return put_user(head, head_ptr);
+	return put_user((struct robust_list_head __user *)head, head_ptr);
 }
 
 /* Constants for the pending_op argument of handle_futex_death */
@@ -4375,16 +4372,17 @@ COMPAT_SYSCALL_DEFINE3(get_robust_list, int, pid,
 			compat_uptr_t __user *, head_ptr,
 			compat_size_t __user *, len_ptr)
 {
-	struct compat_robust_list_head __user *head;
+	void __user *head;
+	int ret;
 
 	if (!futex_cmpxchg_enabled)
 		return -ENOSYS;
 
-	head = futex_get_robust_list_common(pid, true);
-	if (IS_ERR(head))
-		return PTR_ERR(head);
+	ret = futex_get_robust_list_common(pid, true, &head);
+	if (ret)
+		return ret;
 
-	if (put_user(sizeof(*head), len_ptr))
+	if (put_user(sizeof(struct compat_robust_list_head), len_ptr))
 		return -EFAULT;
 	return put_user(ptr_to_compat(head), head_ptr);
 }
