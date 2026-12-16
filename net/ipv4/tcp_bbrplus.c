@@ -219,7 +219,7 @@ static u64 bbr_rate_bytes_per_sec(struct sock *sk, u64 rate, int gain)
 	rate >>= BW_SCALE;
 	if (bbr_pacing_margin_percent)
 		rate -= (rate * bbr_pacing_margin_percent) / 100;
-	return rate;
+	return max(rate, 1ULL);
 }
 
 static u32 bbr_bw_to_pacing_rate(struct sock *sk, u32 bw, int gain)
@@ -253,10 +253,13 @@ static void bbr_set_pacing_rate(struct sock *sk, u32 bw, int gain)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
-	u32 rate = bbr_bw_to_pacing_rate(sk, bw, gain);
+	u32 rate;
 
 	if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
 		bbr_init_pacing_rate_from_rtt(sk);
+	if (!bw)
+		return;
+	rate = bbr_bw_to_pacing_rate(sk, bw, gain);
 	if (bbr_full_bw_reached(sk) || rate > sk->sk_pacing_rate)
 		sk->sk_pacing_rate = rate;
 }
@@ -393,7 +396,6 @@ static u32 bbr_probe_rtt_cwnd(struct sock *sk)
 		return bbr_cwnd_min_target;
 
 	cwnd = bbr_bdp(sk, bbr_bw(sk), bbr_probe_rtt_cwnd_gain);
-	cwnd = bbr_quantization_budget(sk, cwnd);
 	return max(cwnd, bbr_cwnd_min_target);
 }
 
@@ -673,7 +675,7 @@ static void bbr_update_min_rtt(struct sock *sk, const struct rate_sample *rs)
 			       bbr->min_rtt_stamp + bbr_min_rtt_win_sec * HZ);
 	if (rs->rtt_us >= 0 &&
 	    (rs->rtt_us <= bbr->min_rtt_us || filter_expired)) {
-		bbr->min_rtt_us = rs->rtt_us;
+		bbr->min_rtt_us = max_t(u32, rs->rtt_us, 1U);
 		bbr->min_rtt_stamp = tcp_jiffies32;
 	}
 

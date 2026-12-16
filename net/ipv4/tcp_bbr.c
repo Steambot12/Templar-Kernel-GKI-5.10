@@ -171,6 +171,8 @@ struct bbr {
 	u32	alpha_last_delivered_ce; /* tp->delivered_ce at alpha update */
 	u32	last_round_delivered;	 /* delivered in last ECN alpha round */
 	u32	last_round_delivered_ce; /* delivered_ce in last ECN alpha round */
+	u32	prev_delivered_ce;	 /* tp->delivered_ce at previous ACK */
+	u32	loss_round_losses;	 /* cumulative losses in current loss round */
 
 	u8	unused_4;		/* to preserve alignment */
 	/* PLB state removed: PLB is a 6.x mainline feature not available on 5.10 */
@@ -1391,6 +1393,7 @@ static void __bbr_reset_congestion_signals(struct bbr *bbr)
 	bbr->ecn_in_cycle = 0;
 	bbr->bw_latest = 0;
 	bbr->inflight_latest = 0;
+	bbr->loss_round_losses = 0;
 }
 
 static void bbr_reset_congestion_signals(struct sock *sk)
@@ -1670,12 +1673,12 @@ static bool bbr_adapt_upper_bounds(struct sock *sk,
 			ecn_deliv = bbr->last_round_delivered;
 			ecn_ce = bbr->last_round_delivered_ce;
 		}
-		if (bbr_is_inflight_too_high(sk, rs->losses, tx_inflight,
-					     ecn_ce, ecn_deliv)) {
+		if (bbr_is_inflight_too_high(sk, bbr->loss_round_losses,
+					     tx_inflight, ecn_ce, ecn_deliv)) {
 			if (bbr->bw_probe_samples)  /*  sample is from bw probing? */
 				bbr_handle_inflight_too_high(sk, tx_inflight,
 							     rs->is_app_limited);
-		} else {
+		} else if (!rs->losses) {
 			/* Loss/ECN rate is declared safe. Adjust upper bound upward. */
 
 			if (bbr->inflight_hi == ~0U)
@@ -1906,8 +1909,8 @@ static void bbr_check_loss_too_high_in_startup(struct sock *sk,
 			ecn_deliv = bbr->last_round_delivered;
 			ecn_ce = bbr->last_round_delivered_ce;
 		}
-		if (bbr_is_inflight_too_high(sk, rs->losses, tx_inflight,
-					     ecn_ce, ecn_deliv)) {
+		if (bbr_is_inflight_too_high(sk, bbr->loss_round_losses,
+					     tx_inflight, ecn_ce, ecn_deliv)) {
 			bbr_handle_queue_too_high_in_startup(sk);
 			return;
 		}
@@ -2036,6 +2039,8 @@ static bool bbr_run_fast_path(struct sock *sk, bool *update_model,
 	return false;
 }
 
+static void bbr_note_loss(struct sock *sk);
+
 static void bbr_main(struct sock *sk, u32 ack, int flag,
 				 const struct rate_sample *rs)
 {
@@ -2043,6 +2048,7 @@ static void bbr_main(struct sock *sk, u32 ack, int flag,
 	struct bbr *bbr = bbr_priv(sk);
 	struct bbr_context ctx = { 0 };
 	bool update_model = true;
+	bool ece_seen;
 	u32 bw;
 
 	/* cong_control() can fire before .init has allocated our state, e.g.
@@ -2054,6 +2060,9 @@ static void bbr_main(struct sock *sk, u32 ack, int flag,
 	if (unlikely(!bbr))
 		return;
 
+	ece_seen = (s32)(tp->delivered_ce - bbr->prev_delivered_ce) > 0;
+	bbr->prev_delivered_ce = tp->delivered_ce;
+
 	bbr_update_round_start(sk, rs, &ctx);
 	if (bbr->round_start) {
 		bbr->rounds_since_probe =
@@ -2061,9 +2070,13 @@ static void bbr_main(struct sock *sk, u32 ack, int flag,
 		bbr_update_ecn_alpha(sk);
 	}
 
-	bbr->ecn_in_round  |= (bbr->ecn_eligible && (tp->ecn_flags & TCP_ECN_DEMAND_CWR));
+	bbr->ecn_in_round |= (bbr->ecn_eligible && ece_seen);
 	bbr_calculate_bw_sample(sk, rs, &ctx);
 	bbr_update_latest_delivery_signals(sk, rs, &ctx);
+	if (rs->losses > 0) {
+		bbr->loss_round_losses += rs->losses;
+		bbr_note_loss(sk);
+	}
 
 	if (bbr_run_fast_path(sk, &update_model, rs, &ctx))
 		goto out;
@@ -2079,10 +2092,12 @@ static void bbr_main(struct sock *sk, u32 ack, int flag,
 	bbr_bound_cwnd_for_inflight_model(sk);
 
 out:
+	if (bbr->loss_round_start)
+		bbr->loss_round_losses = 0;
 	bbr_advance_latest_delivery_signals(sk, rs, &ctx);
 	bbr->prev_ca_state = inet_csk(sk)->icsk_ca_state;
 	bbr->loss_in_cycle |= rs->losses > 0;
-	bbr->ecn_in_cycle  |= (tp->delivered_ce - bbr->alpha_last_delivered_ce) > 0;
+	bbr->ecn_in_cycle  |= ece_seen;
 }
 
 static void bbr_init(struct sock *sk)
@@ -2166,10 +2181,11 @@ static void bbr_init(struct sock *sk)
 	bbr->prev_probe_too_high = 0;
 	bbr->ecn_eligible = 0;
 	bbr->ecn_alpha = bbr_param(sk, ecn_alpha_init);
-	bbr->alpha_last_delivered = 0;
-	bbr->alpha_last_delivered_ce = 0;
+	bbr->alpha_last_delivered = tp->delivered;
+	bbr->alpha_last_delivered_ce = tp->delivered_ce;
 	bbr->last_round_delivered = 0;
 	bbr->last_round_delivered_ce = 0;
+	bbr->prev_delivered_ce = tp->delivered_ce;
 
 	if (newly_alloc) {
 		/* Publish only after all fields are initialized for lockless RCU readers. */
