@@ -948,13 +948,14 @@ void psi_memstall_tick(struct task_struct *task, int cpu)
 {
 	struct psi_group *group;
 	void *iter = NULL;
-	u64 now = cpu_clock(cpu);
 
 	while ((group = iterate_groups(task, &iter))) {
 		struct psi_group_cpu *groupc;
+		u64 now;
 
 		groupc = per_cpu_ptr(group->pcpu, cpu);
 		write_seqcount_begin(&groupc->seq);
+		now = cpu_clock(cpu);
 		record_times(groupc, now, true);
 		write_seqcount_end(&groupc->seq);
 	}
