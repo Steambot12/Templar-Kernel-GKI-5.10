@@ -2168,6 +2168,8 @@ static void bbr_init(struct sock *sk)
 	bbr->ecn_alpha = bbr_param(sk, ecn_alpha_init);
 	bbr->alpha_last_delivered = 0;
 	bbr->alpha_last_delivered_ce = 0;
+	bbr->last_round_delivered = 0;
+	bbr->last_round_delivered_ce = 0;
 
 	if (newly_alloc) {
 		/* Publish only after all fields are initialized for lockless RCU readers. */
