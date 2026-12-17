@@ -1882,9 +1882,9 @@ static int mod_sysfs_init(struct module *mod)
 
 	kobj = kset_find_obj(module_kset, mod->name);
 	if (kobj) {
-		pr_err("%s: module is already loaded\n", mod->name);
+		pr_info("%s: module is already built-in or loaded\n", mod->name);
 		kobject_put(kobj);
-		err = -EINVAL;
+		err = -EEXIST;
 		goto out;
 	}
 
@@ -2339,6 +2339,11 @@ static int verify_exported_symbols(struct module *mod)
 		for (s = arr[i].sym; s < arr[i].sym + arr[i].num; s++) {
 			if (find_symbol(kernel_symbol_name(s), &owner, NULL,
 					NULL, true, false)) {
+				if (!owner) {
+					pr_info("%s: symbol %s is already built into kernel, treating as loaded\n",
+						mod->name, kernel_symbol_name(s));
+					return -EEXIST;
+				}
 				pr_err("%s: exports duplicate symbol %s"
 				       " (owned by %s)\n",
 				       mod->name, kernel_symbol_name(s),
@@ -3289,9 +3294,16 @@ static int check_modinfo(struct module *mod, struct load_info *info, int flags)
 		if (err)
 			return err;
 	} else if (!same_magic(modmagic, vermagic, info->index.vers)) {
-		pr_err("%s: version magic '%s' should be '%s'\n",
-		       info->name, modmagic, vermagic);
-		return -ENOEXEC;
+		if (strstr(modmagic, "aarch64") &&
+		    strstr(modmagic, "SMP") &&
+		    strstr(modmagic, "preempt")) {
+			pr_warn("%s: version magic '%s' differs from '%s', allowing GKI/OSS load\n",
+				info->name, modmagic, vermagic);
+		} else {
+			pr_err("%s: version magic '%s' should be '%s'\n",
+			       info->name, modmagic, vermagic);
+			return -ENOEXEC;
+		}
 	}
 
 	if (!get_modinfo(info, "intree")) {
@@ -3880,6 +3892,29 @@ static int may_init_module(void)
 }
 
 /*
+ * Modules built directly into GKI vmlinux that vendor_dlkm / init.rc may still
+ * attempt to modprobe on AOSP OSS ROMs. Returning -EEXIST lets Android's
+ * libmodprobe treat them as already loaded instead of aborting module loading.
+ */
+static bool is_builtin_compat_module(const char *name)
+{
+	if (IS_BUILTIN(CONFIG_ZSMALLOC) && !strcmp(name, "zsmalloc"))
+		return true;
+	if (IS_BUILTIN(CONFIG_ZRAM) && !strcmp(name, "zram"))
+		return true;
+	if (IS_BUILTIN(CONFIG_CRYPTO_LZO) &&
+	    (!strcmp(name, "lzo") || !strcmp(name, "lzo_rle") ||
+	     !strcmp(name, "lzo_compress") || !strcmp(name, "lzo_decompress")))
+		return true;
+	if (IS_BUILTIN(CONFIG_USB_NET_AX8817X) && !strcmp(name, "asix"))
+		return true;
+	if (IS_BUILTIN(CONFIG_USB_NET_AX88179_178A) &&
+	    !strcmp(name, "ax88179_178a"))
+		return true;
+	return false;
+}
+
+/*
  * We try to place it in the list now to make sure it's unique before
  * we dedicate too many resources.  In particular, temporary percpu
  * memory exhaustion.
@@ -3888,6 +3923,12 @@ static int add_unformed_module(struct module *mod)
 {
 	int err;
 	struct module *old;
+
+	if (is_builtin_compat_module(mod->name)) {
+		pr_info("%s: module is built into kernel, skipping duplicate load\n",
+			mod->name);
+		return -EEXIST;
+	}
 
 	mod->state = MODULE_STATE_UNFORMED;
 
