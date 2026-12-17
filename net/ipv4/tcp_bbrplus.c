@@ -80,7 +80,7 @@ struct bbr {
 
 static const int bbr_bw_rtts		= CYCLE_LEN + 2;
 static const u32 bbr_min_rtt_win_sec	= 10;
-static const u32 bbr_probe_rtt_mode_ms	= 150;
+static const u32 bbr_probe_rtt_mode_ms	= 40;
 static const int bbr_min_tso_rate	= 1200000;
 static const int bbr_high_gain		= BBR_UNIT * 2885 / 1000 + 1;
 static const int bbr_drain_gain		= BBR_UNIT * 1000 / 2885;
@@ -215,8 +215,11 @@ static u64 bbr_rate_bytes_per_sec(struct sock *sk, u64 rate, int gain)
 	rate *= tcp_mss_to_mtu(sk, tcp_sk(sk)->mss_cache);
 	rate *= gain;
 	rate >>= BBR_SCALE;
-	rate *= USEC_PER_SEC / 100 * (100 - bbr_pacing_margin_percent);
-	return rate >> BW_SCALE;
+	rate *= USEC_PER_SEC;
+	rate >>= BW_SCALE;
+	if (bbr_pacing_margin_percent)
+		rate -= (rate * bbr_pacing_margin_percent) / 100;
+	return max(rate, 1ULL);
 }
 
 static u32 bbr_bw_to_pacing_rate(struct sock *sk, u32 bw, int gain)
@@ -224,7 +227,7 @@ static u32 bbr_bw_to_pacing_rate(struct sock *sk, u32 bw, int gain)
 	u64 rate = bw;
 
 	rate = bbr_rate_bytes_per_sec(sk, rate, gain);
-	rate = min_t(u64, rate, sk->sk_max_pacing_rate);
+	rate = min_t(u64, rate, READ_ONCE(sk->sk_max_pacing_rate));
 	return rate;
 }
 
@@ -233,7 +236,7 @@ static void bbr_init_pacing_rate_from_rtt(struct sock *sk)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
 	u64 bw;
-	u32 rtt_us;
+	u32 rtt_us, rate, min_rate;
 
 	if (tp->srtt_us) {
 		rtt_us = max(tp->srtt_us >> 3, 1U);
@@ -243,19 +246,30 @@ static void bbr_init_pacing_rate_from_rtt(struct sock *sk)
 	}
 	bw = (u64)tp->snd_cwnd * BW_UNIT;
 	do_div(bw, rtt_us);
-	sk->sk_pacing_rate = bbr_bw_to_pacing_rate(sk, bw, bbr_high_gain);
+	rate = bbr_bw_to_pacing_rate(sk, bw, bbr_high_gain);
+	min_rate = min_t(u32, 12000U, READ_ONCE(sk->sk_max_pacing_rate));
+	WRITE_ONCE(sk->sk_pacing_rate, max(rate, min_rate));
 }
 
 static void bbr_set_pacing_rate(struct sock *sk, u32 bw, int gain)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
-	u32 rate = bbr_bw_to_pacing_rate(sk, bw, gain);
+	u32 rate, min_rate;
 
 	if (unlikely(!bbr->has_seen_rtt && tp->srtt_us))
 		bbr_init_pacing_rate_from_rtt(sk);
-	if (bbr_full_bw_reached(sk) || rate > sk->sk_pacing_rate)
-		sk->sk_pacing_rate = rate;
+	if (!bw)
+		return;
+	rate = bbr_bw_to_pacing_rate(sk, bw, gain);
+	/*
+	 * Enforce a lightweight floor (~12 KB/s) so transient cellular fades
+	 * cannot collapse internal TCP pacing into multi-second timer stalls.
+	 */
+	min_rate = min_t(u32, 12000U, READ_ONCE(sk->sk_max_pacing_rate));
+	rate = max(rate, min_rate);
+	if (bbr_full_bw_reached(sk) || rate > READ_ONCE(sk->sk_pacing_rate))
+		WRITE_ONCE(sk->sk_pacing_rate, rate);
 }
 
 static u32 bbr_tso_segs_goal(struct sock *sk)
@@ -375,9 +389,10 @@ static bool bbr_set_cwnd_to_recover_or_restore(
 
 	if (bbr->packet_conservation) {
 		*new_cwnd = max(cwnd, tcp_packets_in_flight(tp) + acked);
+		*new_cwnd = max_t(u32, *new_cwnd, bbr_cwnd_min_target);
 		return true;
 	}
-	*new_cwnd = cwnd;
+	*new_cwnd = max_t(u32, cwnd, bbr_cwnd_min_target);
 	return false;
 }
 
@@ -389,7 +404,6 @@ static u32 bbr_probe_rtt_cwnd(struct sock *sk)
 		return bbr_cwnd_min_target;
 
 	cwnd = bbr_bdp(sk, bbr_bw(sk), bbr_probe_rtt_cwnd_gain);
-	cwnd = bbr_quantization_budget(sk, cwnd);
 	return max(cwnd, bbr_cwnd_min_target);
 }
 
@@ -549,7 +563,7 @@ static void bbr_lt_bw_sampling(struct sock *sk, const struct rate_sample *rs)
 		return;
 
 	t = tcp_stamp_us_delta(tp->delivered_mstamp,
-			       bbr->lt_last_stamp * USEC_PER_MSEC);
+			       (u64)bbr->lt_last_stamp * USEC_PER_MSEC);
 	if (t < USEC_PER_MSEC)
 		return;
 	bw = (u64)delivered * BW_UNIT;
@@ -669,7 +683,7 @@ static void bbr_update_min_rtt(struct sock *sk, const struct rate_sample *rs)
 			       bbr->min_rtt_stamp + bbr_min_rtt_win_sec * HZ);
 	if (rs->rtt_us >= 0 &&
 	    (rs->rtt_us <= bbr->min_rtt_us || filter_expired)) {
-		bbr->min_rtt_us = rs->rtt_us;
+		bbr->min_rtt_us = max_t(u32, rs->rtt_us, 1U);
 		bbr->min_rtt_stamp = tcp_jiffies32;
 	}
 
@@ -742,6 +756,8 @@ static void bbr_init(struct sock *sk)
 	bbr->probe_rtt_done_stamp = 0;
 	bbr->probe_rtt_round_done = 0;
 	bbr->min_rtt_us = tcp_min_rtt(tp);
+	if (bbr->min_rtt_us != ~0U)
+		bbr->min_rtt_us = max_t(u32, bbr->min_rtt_us, 1U);
 	bbr->min_rtt_stamp = tcp_jiffies32;
 	minmax_reset(&bbr->bw, bbr->rtt_cnt, 0);
 	bbr->has_seen_rtt = 0;

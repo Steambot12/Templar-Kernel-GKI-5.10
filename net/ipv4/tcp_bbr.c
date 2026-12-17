@@ -2089,9 +2089,11 @@ static void bbr_init(struct sock *sk)
 
 	bbr->probe_rtt_done_stamp = 0;
 	bbr->probe_rtt_round_done = 0;
-	bbr->probe_rtt_min_us = tcp_min_rtt(tp);
 	bbr->probe_rtt_min_stamp = tcp_jiffies32;
 	bbr->min_rtt_us = tcp_min_rtt(tp);
+	if (bbr->min_rtt_us != ~0U)
+		bbr->min_rtt_us = max_t(u32, bbr->min_rtt_us, 1U);
+	bbr->probe_rtt_min_us = bbr->min_rtt_us;
 	bbr->min_rtt_stamp = tcp_jiffies32;
 
 	bbr->has_seen_rtt = 0;
