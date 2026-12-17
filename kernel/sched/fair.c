@@ -122,8 +122,8 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
  * (UI thread, RenderThread, hwuiTask); also passed to the
  * android_rvh_check_preempt_wakeup vendor hook.
  */
-unsigned int sysctl_sched_wakeup_granularity			= 1500000ULL;
-static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1500000ULL;
+unsigned int sysctl_sched_wakeup_granularity			= 1000000ULL;
+static unsigned int normalized_sysctl_sched_wakeup_granularity	= 1000000ULL;
 
 const_debug unsigned int sysctl_sched_migration_cost	= 500000UL;
 
@@ -7613,15 +7613,14 @@ static inline bool sched_prefer_small_cpu(struct task_struct *p, int cpu)
 	util_min = uclamp_eff_value(p, UCLAMP_MIN);
 
 	/*
-	 * Only bail out of small-core preference on meaningful uclamp.min
-	 * boosts (>= 20% of max capacity) so light UI scroll hints do not
-	 * spill small daily tasks onto Big/Prime during brief overutilized
-	 * windows.
+	 * Do not trap latency-sensitive or UI/game-boosted tasks (>=12.5%
+	 * uclamp.min) onto LITTLE cores during transient overutilized windows;
+	 * HyperOS/Android scroll hints typically request 12-20% uclamp.min.
 	 */
-	if (util_min >= (max_cap / 5))
+	if (uclamp_latency_sensitive(p) || util_min >= (max_cap >> 3))
 		return false;
 
-	if (sched_task_is_top_app(p) || uclamp_latency_sensitive(p))
+	if (sched_task_is_top_app(p))
 		return task_util_est(p) < (max_cap / 5);
 
 	return task_util_est(p) < (max_cap >> 2);
@@ -7639,7 +7638,7 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	bool prefer_small = sched_prefer_small_cpu(p, target);
 	unsigned long max_cap = cpu_rq(target)->rd->max_cpu_capacity;
 	unsigned long big_cap_thresh = (max_cap * 3) / 5;
-	unsigned long prime_util_thresh = (max_cap * 3) / 5;
+	unsigned long prime_util_thresh = (max_cap * 9) / 20;
 	bool prefer_big, prefer_prime, fg_task;
 	unsigned long fit_cap = prefer_small ? ULONG_MAX : 0;
 	unsigned long fit_orig_cap = 0;
@@ -8240,10 +8239,10 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 		}
 		min_pd_cap = min_cap;
 		active_boosted_ls = (latency_sensitive || top_app) &&
-				    (p_util >= ((min_pd_cap * 7) / 8) ||
-				     (boosted && p_util_min >= ((min_pd_cap * 3) / 4)));
+				    (p_util >= ((min_pd_cap * 3) / 4) ||
+				     (boosted && p_util_min >= (min_pd_cap >> 1)));
 		prefer_prime_ls = active_boosted_ls &&
-				  (p_util >= ((rd->max_cpu_capacity * 3) / 5) ||
+				  (p_util >= ((rd->max_cpu_capacity * 9) / 20) ||
 				   p_util_min >= ((rd->max_cpu_capacity * 3) / 5));
 		/*
 		 * Android 15 / HyperOS frequently sets uclamp.latency_sensitive
@@ -8501,18 +8500,12 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	}
 
 	/*
-	 * Keep zero-margin downward migration (from Big/Prime back to LITTLE,
-	 * per b812fc9768e0), while requiring a modest 6.25% energy savings
-	 * before migrating upward onto a higher-capacity cluster so tiny
-	 * active-energy noise does not wake rail-collapsed Big/Prime cores.
+	 * Upstream b812fc9768e0 (Vincent Donnefort): keep zero-margin EAS
+	 * placement so tasks migrate cleanly both upward for UI/game bursts
+	 * and downward back to LITTLE when idle.
 	 */
-	if (best_delta < prev_delta) {
-		if (best_energy_cpu == prev_cpu ||
-		    prev_delta == ULONG_MAX ||
-		    capacity_orig_of(best_energy_cpu) <= capacity_orig_of(prev_cpu) ||
-		    (prev_delta - best_delta) > (prev_delta >> 4))
-			return best_energy_cpu;
-	}
+	if (best_delta < prev_delta)
+		return best_energy_cpu;
 	if (prev_delta == ULONG_MAX && best_thermal_cpu >= 0)
 		return best_thermal_cpu;
 
