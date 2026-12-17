@@ -693,6 +693,14 @@ int get_nohz_timer_target(void)
 			if (cpu == i)
 				continue;
 
+			/*
+			 * On asymmetric systems, never migrate idle background
+			 * timers onto higher-capacity Big/Prime cores.
+			 */
+			if (static_branch_unlikely(&sched_asym_cpucapacity) &&
+			    capacity_orig_of(i) > capacity_orig_of(cpu))
+				continue;
+
 			if (!idle_cpu(i)) {
 				cpu = i;
 				goto unlock;

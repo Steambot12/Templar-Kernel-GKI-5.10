@@ -639,10 +639,11 @@ static inline bool task_is_bore_eligible(struct task_struct *p)
 
 	/*
 	 * Protect latency-sensitive, boosted, top-app, and negative-nice tasks
-	 * from BORE burst demotion using a single RCU cgroup lookup.
+	 * from BORE burst demotion; check cheap task/cgroup properties first
+	 * so top-app and negative-nice tasks skip uclamp_eff_value() work.
 	 */
-	if (uclamp_boosted(p) || task_nice(p) < 0 ||
-	    sched_task_is_fg_protected(p))
+	if (task_nice(p) < 0 || sched_task_is_fg_protected(p) ||
+	    uclamp_boosted(p))
 		return false;
 
 	return true;
@@ -8255,11 +8256,16 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 		/*
 		 * Short-circuit to idle prev_cpu only if it is in min_pd or no
-		 * online CPU in min_pd & sd fits @p (avoiding CPU0 IRQ bias).
+		 * online CPU in min_pd & sd fits @p (avoiding CPU0 IRQ bias and
+		 * preventing false rd->overutilized trips from ignored RT/IRQ load).
 		 */
 		if (!boosted && !active_boosted_ls && available_idle_cpu(prev_cpu) &&
 		    cpumask_test_cpu(prev_cpu, p->cpus_ptr) &&
-		    task_fits_cpu(p, prev_cpu)) {
+		    util_fits_cpu(cpu_util_next(prev_cpu, p, prev_cpu),
+				  p_util_min, p_util_max, prev_cpu) > 0 &&
+		    !cpu_overutilized(prev_cpu) &&
+		    (prev_cpu != 0 ||
+		     capacity_of(0) >= ((arch_scale_cpu_capacity(0) * 15) >> 4))) {
 			bool min_pd_fits = false;
 
 			if (!cpumask_test_cpu(prev_cpu, perf_domain_span(min_pd))) {
@@ -8273,8 +8279,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 					}
 				}
 			}
-			idle = latency_sensitive ? idle_get_state(cpu_rq(prev_cpu)) : NULL;
-			if ((!idle || idle->exit_latency <= 100) && !min_pd_fits) {
+			idle = idle_get_state(cpu_rq(prev_cpu));
+			if ((!idle || idle->exit_latency <= 800) && !min_pd_fits) {
 				rcu_read_unlock();
 				return prev_cpu;
 			}
@@ -8282,13 +8288,37 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 
 		if (!latency_sensitive && !p_util && p_util_min == 0) {
 			int idle_c = -1;
+			unsigned int best_lat = UINT_MAX;
+			unsigned long best_cap = 0;
 
 			for_each_cpu_and(cpu, perf_domain_span(min_pd), sched_domain_span(sd)) {
-				if (!cpumask_test_cpu(cpu, p->cpus_ptr))
+				unsigned int lat;
+				unsigned long cap;
+				bool better = false;
+
+				if (!cpumask_test_cpu(cpu, p->cpus_ptr) ||
+				    !available_idle_cpu(cpu))
 					continue;
-				if (available_idle_cpu(cpu)) {
+
+				idle = idle_get_state(cpu_rq(cpu));
+				lat = idle ? idle->exit_latency : 0;
+				cap = capacity_of(cpu);
+
+				if (idle_c < 0)
+					better = true;
+				else if (lat != best_lat)
+					better = lat < best_lat;
+				else if ((cpu == 0) != (idle_c == 0))
+					better = cpu != 0;
+				else if (cap != best_cap)
+					better = cap > best_cap;
+				else if (cpu == prev_cpu)
+					better = true;
+
+				if (better) {
 					idle_c = cpu;
-					break;
+					best_lat = lat;
+					best_cap = cap;
 				}
 			}
 			if (idle_c >= 0) {
@@ -8779,9 +8809,10 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 * EEVDF wakeup preemption: an eligible wakee preempts only when its
 	 * deadline advantage over the current entity exceeds one wakeup
 	 * granularity (virtual, of the wakee). Protect foreground/top-app
-	 * tasks from cross-cgroup preemption by unboosted background wakeups.
+	 * tasks from cross-cgroup preemption by unboosted background userspace
+	 * wakeups, without starving kernel threads (ksoftirqd, RCU, I/O).
 	 */
-	if (!entity_is_task(se) &&
+	if (!entity_is_task(se) && !(p->flags & PF_KTHREAD) &&
 	    (uclamp_boosted(curr) || sched_task_is_fg_protected(curr)) &&
 	    !uclamp_boosted(p) && !sched_task_is_fg_protected(p) &&
 	    p->prio >= curr->prio)
@@ -8819,6 +8850,21 @@ preempt:
 	if (sched_feat(LAST_BUDDY) && scale && entity_is_task(se))
 		set_last_buddy(se);
 }
+
+#ifdef CONFIG_FAIR_GROUP_SCHED
+/*
+ * Keep prev_sum_exec_runtime and EEVDF RUN_TO_PARITY state current on
+ * entities that stayed selected across pick_next_task_fair() without passing
+ * through set_next_entity(), avoiding perpetual per-tick check_preempt_tick()
+ * reschedules on long-running foreground/game threads.
+ */
+static inline void refresh_curr_entity_slice(struct sched_entity *se)
+{
+	se->prev_sum_exec_runtime = se->sum_exec_runtime;
+	if (sched_feat(RUN_TO_PARITY))
+		se->vlag = se->deadline;
+}
+#endif
 
 struct task_struct *
 pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf)
@@ -8906,6 +8952,11 @@ again:
 
 		put_prev_entity(cfs_rq, pse);
 		set_next_entity(cfs_rq, se);
+		for (se = parent_entity(se); se; se = parent_entity(se))
+			refresh_curr_entity_slice(se);
+	} else {
+		for_each_sched_entity(se)
+			refresh_curr_entity_slice(se);
 	}
 
 	goto done;

@@ -461,21 +461,19 @@ struct task_group {
 
 extern struct task_group *sched_top_app_tg;
 
+#ifdef CONFIG_CGROUP_SCHED
 static inline bool sched_task_is_top_app(struct task_struct *p)
 {
 	struct task_group *top_tg = READ_ONCE(sched_top_app_tg);
-	struct cgroup_subsys_state *css;
-	bool ret = false;
 
-	if (!top_tg)
-		return false;
-	rcu_read_lock();
-	css = task_css(p, cpu_cgrp_id);
-	if (css && container_of(css, struct task_group, css) == top_tg)
-		ret = true;
-	rcu_read_unlock();
-	return ret;
+	return top_tg && READ_ONCE(p->sched_task_group) == top_tg;
 }
+#else
+static inline bool sched_task_is_top_app(struct task_struct *p)
+{
+	return false;
+}
+#endif
 
 typedef int (*tg_visitor)(struct task_group *, void *);
 
@@ -2640,37 +2638,27 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline bool uclamp_latency_sensitive(struct task_struct *p)
 {
-	struct cgroup_subsys_state *css;
-	struct task_group *tg;
-	bool latency_sensitive = false;
+	struct task_group *tg = READ_ONCE(p->sched_task_group);
 
-	rcu_read_lock();
-	css = task_css(p, cpu_cgrp_id);
-	if (css) {
-		tg = container_of(css, struct task_group, css);
-		latency_sensitive = READ_ONCE(tg->latency_sensitive);
-	}
-	rcu_read_unlock();
+	if (!tg || tg == &root_task_group)
+		return false;
 
-	return latency_sensitive;
+	return READ_ONCE(tg->latency_sensitive);
 }
 
 static inline bool sched_task_is_fg_protected(struct task_struct *p)
 {
-	struct task_group *top_tg = READ_ONCE(sched_top_app_tg);
-	struct cgroup_subsys_state *css;
-	struct task_group *tg;
-	bool ret = false;
+	struct task_group *tg = READ_ONCE(p->sched_task_group);
+	struct task_group *top_tg;
 
-	rcu_read_lock();
-	css = task_css(p, cpu_cgrp_id);
-	if (css) {
-		tg = container_of(css, struct task_group, css);
-		ret = READ_ONCE(tg->latency_sensitive) || (top_tg && tg == top_tg);
-	}
-	rcu_read_unlock();
+	if (!tg || tg == &root_task_group)
+		return false;
 
-	return ret;
+	top_tg = READ_ONCE(sched_top_app_tg);
+	if (top_tg && tg == top_tg)
+		return true;
+
+	return READ_ONCE(tg->latency_sensitive);
 }
 #else
 static inline bool uclamp_latency_sensitive(struct task_struct *p)
