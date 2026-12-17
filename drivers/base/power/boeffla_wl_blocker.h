@@ -32,8 +32,17 @@
  * Steering (SHS), QMAP control channels, and MediaTek cellular data paths,
  * causing mobile data stalls ("connecting" / UDP game network freezes).
  */
+/*
+ * Universal safe default block list across Qualcomm/MediaTek/AOSP/HyperOS:
+ * strictly limited to pure diagnostic/telemetry loggers (Qualcomm diag/CNSS
+ * packet logging, MediaTek modem logger) and passive screen-off Wi-Fi
+ * background scans (extscan/PNO). Never blocks active cellular/IPA/RmNet,
+ * Wi-Fi RX/WoW, Bluetooth/TWS, USB, sensors, alarms, or fingerprint T2W.
+ */
 #define LIST_WL_DEFAULT \
-	"DIAG_WS;wlan_extscan_wl;wlan_pno_wl"
+	"DIAG_WS;diag_ws;diag_mdlog;qcom_cnss_diag;cnss_diag;" \
+	"wlan_logging_pkt_wake;wlan_extscan_wl;wlan_pno_wl;" \
+	"mtk_mdlogger;mdlogger_wakelock"
 /*
  * fpc_ttw_wl (fingerprint touch-to-wake) was added here to silence pocket
  * wakes, but it breaks the primary screen-off wake path on in-display
