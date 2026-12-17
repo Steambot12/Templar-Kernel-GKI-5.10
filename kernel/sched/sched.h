@@ -459,6 +459,22 @@ struct task_group {
 #define MAX_SHARES		(1UL << 18)
 #endif
 
+extern struct task_group *sched_top_app_tg;
+
+#ifdef CONFIG_CGROUP_SCHED
+static inline bool sched_task_is_top_app(struct task_struct *p)
+{
+	struct task_group *top_tg = READ_ONCE(sched_top_app_tg);
+
+	return top_tg && READ_ONCE(p->sched_task_group) == top_tg;
+}
+#else
+static inline bool sched_task_is_top_app(struct task_struct *p)
+{
+	return false;
+}
+#endif
+
 typedef int (*tg_visitor)(struct task_group *, void *);
 
 extern int walk_tg_tree_from(struct task_group *from,
@@ -524,6 +540,11 @@ static inline void set_task_rq_fair(struct sched_entity *se,
 #else /* CONFIG_CGROUP_SCHED */
 
 struct cfs_bandwidth { };
+
+static inline bool sched_task_is_top_app(struct task_struct *p)
+{
+	return false;
+}
 
 #endif	/* CONFIG_CGROUP_SCHED */
 
@@ -1137,6 +1158,11 @@ DECLARE_PER_CPU_SHARED_ALIGNED(struct rq, runqueues);
 #define cpu_curr(cpu)		(cpu_rq(cpu)->curr)
 #define raw_rq()		raw_cpu_ptr(&runqueues)
 
+#ifdef CONFIG_SMP
+extern void update_rq_avg_idle(struct rq *rq);
+#else
+static inline void update_rq_avg_idle(struct rq *rq) { }
+#endif
 extern void update_rq_clock(struct rq *rq);
 
 static inline u64 __rq_clock_broken(struct rq *rq)
@@ -2612,19 +2638,37 @@ static inline bool uclamp_rq_is_idle(struct rq *rq)
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline bool uclamp_latency_sensitive(struct task_struct *p)
 {
-	struct cgroup_subsys_state *css = task_css(p, cpu_cgrp_id);
-	struct task_group *tg;
+	struct task_group *tg = READ_ONCE(p->sched_task_group);
 
-	if (!css)
+	if (!tg || tg == &root_task_group)
 		return false;
-	tg = container_of(css, struct task_group, css);
 
-	return tg->latency_sensitive;
+	return READ_ONCE(tg->latency_sensitive);
+}
+
+static inline bool sched_task_is_fg_protected(struct task_struct *p)
+{
+	struct task_group *tg = READ_ONCE(p->sched_task_group);
+	struct task_group *top_tg;
+
+	if (!tg || tg == &root_task_group)
+		return false;
+
+	top_tg = READ_ONCE(sched_top_app_tg);
+	if (top_tg && tg == top_tg)
+		return true;
+
+	return READ_ONCE(tg->latency_sensitive);
 }
 #else
 static inline bool uclamp_latency_sensitive(struct task_struct *p)
 {
 	return false;
+}
+
+static inline bool sched_task_is_fg_protected(struct task_struct *p)
+{
+	return sched_task_is_top_app(p);
 }
 #endif /* CONFIG_UCLAMP_TASK_GROUP */
 

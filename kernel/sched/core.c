@@ -693,6 +693,14 @@ int get_nohz_timer_target(void)
 			if (cpu == i)
 				continue;
 
+			/*
+			 * On asymmetric systems, never migrate idle background
+			 * timers onto higher-capacity Big/Prime cores.
+			 */
+			if (static_branch_unlikely(&sched_asym_cpucapacity) &&
+			    capacity_orig_of(i) > capacity_orig_of(cpu))
+				continue;
+
 			if (!idle_cpu(i)) {
 				cpu = i;
 				goto unlock;
@@ -7473,6 +7481,8 @@ int in_sched_functions(unsigned long addr)
  */
 struct task_group root_task_group;
 EXPORT_SYMBOL_GPL(root_task_group);
+struct task_group *sched_top_app_tg;
+EXPORT_SYMBOL_GPL(sched_top_app_tg);
 LIST_HEAD(task_groups);
 EXPORT_SYMBOL_GPL(task_groups);
 
@@ -8070,6 +8080,7 @@ static int cpu_cgroup_css_online(struct cgroup_subsys_state *css)
 			 * exit-latency idle CPU immediately without synthetic clamp floor inflating
 			 * idle utilization or delaying deep sleep.
 			 */
+			WRITE_ONCE(sched_top_app_tg, tg);
 			tg->latency_sensitive = 1;
 		} else if (is_bg) {
 			/* Background work: capped to avoid burning power and heating CPU */
@@ -8091,6 +8102,8 @@ static void cpu_cgroup_css_released(struct cgroup_subsys_state *css)
 {
 	struct task_group *tg = css_tg(css);
 
+	if (READ_ONCE(sched_top_app_tg) == tg)
+		WRITE_ONCE(sched_top_app_tg, NULL);
 	sched_offline_group(tg);
 }
 
