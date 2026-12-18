@@ -6823,6 +6823,12 @@ static inline bool cpu_overutilized(int cpu)
 	return !util_fits_cpu(cpu_util(cpu), rq_util_min, rq_util_max, cpu);
 }
 
+static inline void set_rd_overload(struct root_domain *rd, int status)
+{
+	if (READ_ONCE(rd->overload) != status)
+		WRITE_ONCE(rd->overload, status);
+}
+
 static inline void set_rd_overutilized_status(struct root_domain *rd,
 					      unsigned int status)
 {
@@ -10958,7 +10964,7 @@ next_group:
 		struct root_domain *rd = env->dst_rq->rd;
 
 		/* update overload indicator if we are at root domain */
-		WRITE_ONCE(rd->overload, sg_status & SG_OVERLOAD);
+		set_rd_overload(rd, sg_status & SG_OVERLOAD);
 
 		/* Update over-utilization (tipping point, U >= 0) indicator */
 		set_rd_overutilized_status(rd, sg_status & SG_OVERUTILIZED);
