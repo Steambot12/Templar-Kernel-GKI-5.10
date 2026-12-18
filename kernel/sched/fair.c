@@ -12570,6 +12570,7 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 	int pulled_task = 0;
 	u64 curr_cost = 0;
 	int done = 0;
+	bool updated_next_balance = false;
 
 	trace_android_rvh_sched_newidle_balance(this_rq, rf, &pulled_task, &done);
 	if (done)
@@ -12606,16 +12607,8 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 
 	if (this_rq->avg_idle < sysctl_sched_migration_cost ||
 	    (!READ_ONCE(this_rq->rd->overload) &&
-	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized)))) {
-
-		rcu_read_lock();
-		sd = rcu_dereference_check_sched_domain(this_rq->sd);
-		if (sd)
-			update_next_balance(sd, &next_balance);
-		rcu_read_unlock();
-
+	     !(sched_energy_enabled() && READ_ONCE(this_rq->rd->overutilized))))
 		goto out;
-	}
 
 	raw_spin_unlock(&this_rq->lock);
 
@@ -12625,10 +12618,8 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 		int continue_balancing = 1;
 		u64 t0, domain_cost;
 
-		if (this_rq->avg_idle < curr_cost + sd->max_newidle_lb_cost) {
-			update_next_balance(sd, &next_balance);
+		if (this_rq->avg_idle < curr_cost + sd->max_newidle_lb_cost)
 			break;
-		}
 
 		if (sd->flags & SD_BALANCE_NEWIDLE) {
 			t0 = sched_clock_cpu(this_cpu);
@@ -12642,9 +12633,10 @@ static int sched_balance_newidle(struct rq *this_rq, struct rq_flags *rf)
 				sd->max_newidle_lb_cost = domain_cost;
 
 			curr_cost += domain_cost;
+			sd->last_balance = jiffies;
+			update_next_balance(sd, &next_balance);
+			updated_next_balance = true;
 		}
-
-		update_next_balance(sd, &next_balance);
 
 		/*
 		 * Stop searching for tasks to pull if there are
@@ -12671,7 +12663,8 @@ out:
 		pulled_task = 1;
 
 	/* Move the next balance forward */
-	if (time_after(this_rq->next_balance, next_balance))
+	if (updated_next_balance &&
+	    time_after(this_rq->next_balance, next_balance))
 		this_rq->next_balance = next_balance;
 
 	/* Is there a task of a high priority class? */
