@@ -244,11 +244,18 @@ bool cpu_latency_qos_request_active(struct pm_qos_request *req)
 }
 EXPORT_SYMBOL_GPL(cpu_latency_qos_request_active);
 
+static inline s32 cpu_latency_qos_effective_limit(void)
+{
+	return min(cpu_latency_qos_limit(), cpu_wakeup_latency_qos_limit());
+}
+
 static void cpu_latency_qos_apply(struct pm_qos_request *req,
 				  enum pm_qos_req_action action, s32 value)
 {
+	s32 prev_eff = cpu_latency_qos_effective_limit();
 	int ret = pm_qos_update_target(req->qos, &req->node, action, value);
-	if (ret > 0)
+
+	if (ret > 0 && cpu_latency_qos_effective_limit() != prev_eff)
 		wake_up_all_idle_cpus();
 }
 
@@ -394,6 +401,9 @@ static ssize_t cpu_latency_qos_write(struct file *filp, const char __user *buf,
 			return ret;
 	}
 
+	if (value < 0 && value != PM_QOS_DEFAULT_VALUE)
+		return -EINVAL;
+
 	cpu_latency_qos_update_request(filp->private_data, value);
 
 	return count;
@@ -434,6 +444,17 @@ s32 cpu_wakeup_latency_qos_limit(void)
 	return pm_qos_read_value(&cpu_wakeup_latency_constraints);
 }
 
+static void cpu_wakeup_latency_qos_apply(struct pm_qos_request *req,
+					 enum pm_qos_req_action action,
+					 s32 value)
+{
+	s32 prev_eff = cpu_latency_qos_effective_limit();
+	int ret = pm_qos_update_target(req->qos, &req->node, action, value);
+
+	if (ret > 0 && cpu_latency_qos_effective_limit() != prev_eff)
+		wake_up_all_idle_cpus();
+}
+
 static int cpu_wakeup_latency_qos_open(struct inode *inode, struct file *filp)
 {
 	struct pm_qos_request *req;
@@ -455,10 +476,12 @@ static int cpu_wakeup_latency_qos_release(struct inode *inode,
 {
 	struct pm_qos_request *req = filp->private_data;
 
+	if (!req)
+		return 0;
+
 	filp->private_data = NULL;
-	if (pm_qos_update_target(req->qos, &req->node, PM_QOS_REMOVE_REQ,
-				 PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) > 0)
-		wake_up_all_idle_cpus();
+	cpu_wakeup_latency_qos_apply(req, PM_QOS_REMOVE_REQ,
+				     PM_QOS_RESUME_LATENCY_NO_CONSTRAINT);
 	kfree(req);
 
 	return 0;
@@ -479,22 +502,29 @@ static ssize_t cpu_wakeup_latency_qos_write(struct file *filp,
 	struct pm_qos_request *req = filp->private_data;
 	s32 value;
 
+	if (!req)
+		return -EINVAL;
+
 	if (count == sizeof(s32)) {
 		if (copy_from_user(&value, buf, sizeof(s32)))
 			return -EFAULT;
 	} else {
 		int ret;
 
-		ret = kstrtos32_from_user(buf, count, 16, &value);
+		ret = kstrtos32_from_user(buf, count, 0, &value);
 		if (ret)
 			return ret;
 	}
 
-	if (value < 0)
+	if (value == PM_QOS_DEFAULT_VALUE)
+		value = PM_QOS_RESUME_LATENCY_NO_CONSTRAINT;
+	else if (value < 0)
 		return -EINVAL;
 
-	if (pm_qos_update_target(req->qos, &req->node, PM_QOS_UPDATE_REQ, value) > 0)
-		wake_up_all_idle_cpus();
+	if (value == READ_ONCE(req->node.prio))
+		return count;
+
+	cpu_wakeup_latency_qos_apply(req, PM_QOS_UPDATE_REQ, value);
 
 	return count;
 }

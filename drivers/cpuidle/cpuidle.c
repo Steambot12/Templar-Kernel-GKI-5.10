@@ -178,7 +178,8 @@ int cpuidle_enter_s2idle(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 {
 	s32 wake_lat = cpu_wakeup_latency_qos_limit();
 	u64 max_lat_ns = (wake_lat == PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) ?
-			 U64_MAX : (u64)wake_lat * NSEC_PER_USEC;
+			 U64_MAX :
+			 (wake_lat <= 0 ? 0 : (u64)wake_lat * NSEC_PER_USEC);
 	int index;
 
 	/*

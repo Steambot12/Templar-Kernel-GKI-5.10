@@ -229,7 +229,8 @@ static void cpuidle_idle_call(bool stop_tick)
 
 			wake_lat = cpu_wakeup_latency_qos_limit();
 			max_latency_ns = (wake_lat == PM_QOS_RESUME_LATENCY_NO_CONSTRAINT) ?
-					 U64_MAX : (u64)wake_lat * NSEC_PER_USEC;
+					 U64_MAX :
+					 (wake_lat <= 0 ? 0 : (u64)wake_lat * NSEC_PER_USEC);
 		} else {
 			max_latency_ns = dev->forced_idle_latency_limit_ns;
 		}
