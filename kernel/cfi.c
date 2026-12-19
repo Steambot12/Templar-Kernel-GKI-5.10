@@ -196,6 +196,9 @@ static void update_shadow(struct module *mod, unsigned long base_addr,
 	struct cfi_shadow *next;
 	unsigned long min_addr, max_addr;
 
+	if (IS_ENABLED(CONFIG_CFI_FORCE_SKIP_CHECK))
+		return;
+
 	next = (struct cfi_shadow *)vmalloc(SHADOW_SIZE);
 	WARN_ON(!next);
 
