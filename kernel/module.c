@@ -1346,8 +1346,8 @@ static int check_version(const struct load_info *info,
 	return 1;
 
 bad_version:
-	pr_warn("%s: disagrees about version of symbol %s, but ignore...\n",
-	       info->name, symname);
+	pr_warn_once("%s: disagrees about version of symbol %s (ignoring CRC mismatches for GKI/OSS modules)\n",
+		     info->name, symname);
 	return 1;
 }
 
@@ -3297,8 +3297,8 @@ static int check_modinfo(struct module *mod, struct load_info *info, int flags)
 		if (strstr(modmagic, "aarch64") &&
 		    strstr(modmagic, "SMP") &&
 		    strstr(modmagic, "preempt")) {
-			pr_warn("%s: version magic '%s' differs from '%s', allowing GKI/OSS load\n",
-				info->name, modmagic, vermagic);
+			pr_warn_once("%s: version magic '%s' differs from '%s', allowing GKI/OSS load\n",
+				     info->name, modmagic, vermagic);
 		} else {
 			pr_err("%s: version magic '%s' should be '%s'\n",
 			       info->name, modmagic, vermagic);
@@ -3925,8 +3925,8 @@ static int add_unformed_module(struct module *mod)
 	struct module *old;
 
 	if (is_builtin_compat_module(mod->name)) {
-		pr_info("%s: module is built into kernel, skipping duplicate load\n",
-			mod->name);
+		pr_debug("%s: module is built into kernel, skipping duplicate load\n",
+			 mod->name);
 		return -EEXIST;
 	}
 
@@ -4093,7 +4093,7 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	 * module_blacklist= entries still fail with -EPERM.
 	 */
 	if (builtin_blacklisted(info->name)) {
-		pr_info("Module %s is built-in, skipping load\n", info->name);
+		pr_debug("Module %s is built-in, skipping load\n", info->name);
 		goto free_copy;
 	}
 
