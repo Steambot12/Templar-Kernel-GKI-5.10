@@ -80,7 +80,7 @@ struct bbr {
 
 static const int bbr_bw_rtts		= CYCLE_LEN + 2;
 static const u32 bbr_min_rtt_win_sec	= 10;
-static const u32 bbr_probe_rtt_mode_ms	= 40;
+static const u32 bbr_probe_rtt_mode_ms	= 200;
 static const int bbr_min_tso_rate	= 1200000;
 static const int bbr_high_gain		= BBR_UNIT * 2885 / 1000 + 1;
 static const int bbr_drain_gain		= BBR_UNIT * 1000 / 2885;
@@ -169,7 +169,7 @@ static void bbr_drain_to_target_cycling(struct sock *sk,
 	bw = bbr_max_bw(sk);
 
 	if (bbr->pacing_gain < BBR_UNIT) {
-		if (inflight <= bbr_inflight(sk, bw, BBR_UNIT * 95 / 100))
+		if (inflight <= bbr_inflight(sk, bw, BBR_UNIT))
 			bbr_set_cycle_idx(sk, BBR_BW_PROBE_CRUISE);
 		return;
 	}
@@ -247,7 +247,7 @@ static void bbr_init_pacing_rate_from_rtt(struct sock *sk)
 	bw = (u64)tp->snd_cwnd * BW_UNIT;
 	do_div(bw, rtt_us);
 	rate = bbr_bw_to_pacing_rate(sk, bw, bbr_high_gain);
-	min_rate = min_t(u32, 12000U, READ_ONCE(sk->sk_max_pacing_rate));
+	min_rate = min_t(u32, 64000U, READ_ONCE(sk->sk_max_pacing_rate));
 	WRITE_ONCE(sk->sk_pacing_rate, max(rate, min_rate));
 }
 
@@ -266,7 +266,7 @@ static void bbr_set_pacing_rate(struct sock *sk, u32 bw, int gain)
 	 * Enforce a lightweight floor (~12 KB/s) so transient cellular fades
 	 * cannot collapse internal TCP pacing into multi-second timer stalls.
 	 */
-	min_rate = min_t(u32, 12000U, READ_ONCE(sk->sk_max_pacing_rate));
+	min_rate = min_t(u32, 64000U, READ_ONCE(sk->sk_max_pacing_rate));
 	rate = max(rate, min_rate);
 	if (bbr_full_bw_reached(sk) || rate > READ_ONCE(sk->sk_pacing_rate))
 		WRITE_ONCE(sk->sk_pacing_rate, rate);
@@ -784,7 +784,7 @@ static void bbr_init(struct sock *sk)
 
 static u32 bbr_sndbuf_expand(struct sock *sk)
 {
-	return 4;
+	return 3;
 }
 
 static u32 bbr_undo_cwnd(struct sock *sk)
