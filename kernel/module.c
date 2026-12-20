@@ -3598,6 +3598,24 @@ static bool builtin_blacklisted(const char *module_name)
 	return false;
 }
 
+static bool is_builtin_compat_module(const char *name)
+{
+	if (IS_BUILTIN(CONFIG_ZSMALLOC) && !strcmp(name, "zsmalloc"))
+		return true;
+	if (IS_BUILTIN(CONFIG_ZRAM) && !strcmp(name, "zram"))
+		return true;
+	if (IS_BUILTIN(CONFIG_CRYPTO_LZO) &&
+	    (!strcmp(name, "lzo") || !strcmp(name, "lzo_rle") ||
+	     !strcmp(name, "lzo_compress") || !strcmp(name, "lzo_decompress")))
+		return true;
+	if (IS_BUILTIN(CONFIG_USB_NET_AX8817X) && !strcmp(name, "asix"))
+		return true;
+	if (IS_BUILTIN(CONFIG_USB_NET_AX88179_178A) &&
+	    !strcmp(name, "ax88179_178a"))
+		return true;
+	return false;
+}
+
 static bool blacklisted(const char *module_name)
 {
 	const char *p;
@@ -3892,29 +3910,6 @@ static int may_init_module(void)
 }
 
 /*
- * Modules built directly into GKI vmlinux that vendor_dlkm / init.rc may still
- * attempt to modprobe on AOSP OSS ROMs. Returning -EEXIST lets Android's
- * libmodprobe treat them as already loaded instead of aborting module loading.
- */
-static bool is_builtin_compat_module(const char *name)
-{
-	if (IS_BUILTIN(CONFIG_ZSMALLOC) && !strcmp(name, "zsmalloc"))
-		return true;
-	if (IS_BUILTIN(CONFIG_ZRAM) && !strcmp(name, "zram"))
-		return true;
-	if (IS_BUILTIN(CONFIG_CRYPTO_LZO) &&
-	    (!strcmp(name, "lzo") || !strcmp(name, "lzo_rle") ||
-	     !strcmp(name, "lzo_compress") || !strcmp(name, "lzo_decompress")))
-		return true;
-	if (IS_BUILTIN(CONFIG_USB_NET_AX8817X) && !strcmp(name, "asix"))
-		return true;
-	if (IS_BUILTIN(CONFIG_USB_NET_AX88179_178A) &&
-	    !strcmp(name, "ax88179_178a"))
-		return true;
-	return false;
-}
-
-/*
  * We try to place it in the list now to make sure it's unique before
  * we dedicate too many resources.  In particular, temporary percpu
  * memory exhaustion.
@@ -3923,12 +3918,6 @@ static int add_unformed_module(struct module *mod)
 {
 	int err;
 	struct module *old;
-
-	if (is_builtin_compat_module(mod->name)) {
-		pr_debug("%s: module is built into kernel, skipping duplicate load\n",
-			 mod->name);
-		return -EEXIST;
-	}
 
 	mod->state = MODULE_STATE_UNFORMED;
 
@@ -4092,7 +4081,7 @@ static int load_module(struct load_info *info, const char __user *uargs,
 	 * vendor modules.load attempts to load them. Explicit cmdline
 	 * module_blacklist= entries still fail with -EPERM.
 	 */
-	if (builtin_blacklisted(info->name)) {
+	if (builtin_blacklisted(info->name) || is_builtin_compat_module(info->name)) {
 		pr_debug("Module %s is built-in, skipping load\n", info->name);
 		goto free_copy;
 	}
