@@ -1061,6 +1061,12 @@ bool rfx_dl_bw_exceeded_gki510(int cpu, unsigned long bw_min)
 }
 EXPORT_SYMBOL_GPL(rfx_dl_bw_exceeded_gki510);
 
+bool rfx_cpu_has_rt_gki510(int cpu)
+{
+	return READ_ONCE(cpu_rq(cpu)->rt.rt_nr_running) > 0;
+}
+EXPORT_SYMBOL_GPL(rfx_cpu_has_rt_gki510);
+
 /**
  * rfx_setattr_sugov_gki510 - put Vorpal's DVFS worker in the SUGOV DL class.
  *
