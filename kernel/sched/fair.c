@@ -5282,7 +5282,8 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 	if (!initial && entity_is_task(se)) {
 		struct task_struct *tp = task_of(se);
 
-		if (uclamp_boosted(tp) || sched_task_is_fg_protected(tp))
+		if (uclamp_boosted(tp) || sched_task_is_fg_protected(tp) ||
+		    task_nice(tp) <= -10)
 			se->slice = max_t(u64, sysctl_sched_min_granularity >> 1, 1);
 	}
 	vslice = calc_delta_fair(se->slice, se);
@@ -8835,9 +8836,10 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	    p->prio >= curr->prio)
 		return;
 
-	if ((uclamp_boosted(p) || sched_task_is_fg_protected(p)) &&
-	    !uclamp_boosted(curr) && !sched_task_is_fg_protected(curr) &&
-	    p->prio <= curr->prio &&
+	if (!uclamp_boosted(curr) && !sched_task_is_fg_protected(curr) &&
+	    (((uclamp_boosted(p) || sched_task_is_fg_protected(p)) &&
+	      p->prio <= curr->prio) ||
+	     (task_nice(p) <= -10 && p->prio < curr->prio)) &&
 	    entity_eligible(cfs_rq_of(pse), pse) &&
 	    (s64)(se->deadline - pse->deadline) >= 0) {
 		if (!next_buddy_marked)
