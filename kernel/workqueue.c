@@ -49,6 +49,7 @@
 #include <linux/moduleparam.h>
 #include <linux/uaccess.h>
 #include <linux/sched/isolation.h>
+#include <linux/sched/topology.h>
 #include <linux/nmi.h>
 #include <linux/kvm_para.h>
 
@@ -1387,12 +1388,42 @@ static bool is_chained_work(struct workqueue_struct *wq)
  * by wq_unbound_cpumask.  Otherwise, round robin among the allowed ones to
  * avoid perturbing sensitive tasks.
  */
+static unsigned long wq_little_cap_limit(void)
+{
+	unsigned long min_cap = ULONG_MAX;
+	int target;
+
+	for_each_cpu_and(target, wq_unbound_cpumask, cpu_online_mask) {
+		unsigned long cap = arch_scale_cpu_capacity(target);
+
+		if (cap < min_cap)
+			min_cap = cap;
+	}
+
+	return min_cap == ULONG_MAX ? 0 : min_cap + (min_cap >> 3);
+}
+
 static int wq_select_unbound_cpu(int cpu)
 {
 	static bool printed_dbg_warning;
 	int new_cpu;
 
 	if (likely(!wq_debug_force_rr_cpu)) {
+		if (wq_power_efficient) {
+			unsigned long cap_limit = wq_little_cap_limit();
+			int target;
+
+			if (cpumask_test_cpu(cpu, wq_unbound_cpumask) &&
+			    arch_scale_cpu_capacity(cpu) <= cap_limit)
+				return cpu;
+
+			for_each_cpu_and(target, wq_unbound_cpumask, cpu_online_mask) {
+				if (arch_scale_cpu_capacity(target) <= cap_limit &&
+				    available_idle_cpu(target))
+					return target;
+			}
+		}
+
 		if (cpumask_test_cpu(cpu, wq_unbound_cpumask))
 			return cpu;
 	} else if (!printed_dbg_warning) {
