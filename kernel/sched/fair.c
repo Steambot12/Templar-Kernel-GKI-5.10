@@ -5273,6 +5273,12 @@ place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int initial)
 	s64 lag = 0;
 
 	se->slice = sysctl_sched_min_granularity;
+	if (!initial && entity_is_task(se)) {
+		struct task_struct *tp = task_of(se);
+		if (uclamp_boosted(tp) || sched_task_is_fg_protected(tp) ||
+		    task_nice(tp) <= -10)
+			se->slice = max_t(u64, sysctl_sched_min_granularity >> 1, 1);
+	}
 	vslice = calc_delta_fair(se->slice, se);
 
 	/*
@@ -8705,8 +8711,8 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	 * unboosted non-latency-sensitive wakeups cannot preempt boosted or
 	 * latency-sensitive running tasks of equal or higher static prio.
 	 */
-	if ((!uclamp_boosted(curr) && !uclamp_latency_sensitive(curr)) ||
-	    uclamp_boosted(p) || uclamp_latency_sensitive(p) ||
+	if ((!uclamp_boosted(curr) && !sched_task_is_fg_protected(curr)) ||
+	    uclamp_boosted(p) || sched_task_is_fg_protected(p) ||
 	    p->prio < curr->prio) {
 		if (do_preempt_weight(cfs_rq_of(pse), pse, se))
 			goto preempt;
@@ -8716,19 +8722,26 @@ static void check_preempt_wakeup(struct rq *rq, struct task_struct *p, int wake_
 	/*
 	 * EEVDF wakeup preemption: an eligible wakee preempts only when its
 	 * deadline advantage over the current entity exceeds one wakeup
-	 * granularity (virtual, of the wakee). Without the guard, two
-	 * interacting tasks with near-equal vruntimes preempt each other on
-	 * every wakeup -- a ping-pong that keeps light pairs (binder,
-	 * RenderThread) from settling and raises screen-off power. CFS had
-	 * this guard via wakeup_preempt_entity(); upstream EEVDF has it via
-	 * do_preempt_short/protect_slice, which depends on DELAY_DEQUEUE
-	 * infrastructure this 5.10 backport does not carry.
+	 * granularity (virtual, of the wakee). Protect foreground/top-app
+	 * tasks from cross-cgroup preemption by unboosted background userspace
+	 * wakeups, without starving kernel threads (ksoftirqd, RCU, I/O).
 	 */
-	if (!entity_is_task(se) &&
-	    (uclamp_boosted(curr) || uclamp_latency_sensitive(curr)) &&
-	    !uclamp_boosted(p) && !uclamp_latency_sensitive(p) &&
+	if (!entity_is_task(se) && !(p->flags & PF_KTHREAD) &&
+	    (uclamp_boosted(curr) || sched_task_is_fg_protected(curr)) &&
+	    !uclamp_boosted(p) && !sched_task_is_fg_protected(p) &&
 	    p->prio >= curr->prio)
 		return;
+
+	if (!uclamp_boosted(curr) && !sched_task_is_fg_protected(curr) &&
+	    (((uclamp_boosted(p) || sched_task_is_fg_protected(p)) &&
+	      p->prio <= curr->prio) ||
+	     (task_nice(p) <= -10 && p->prio < curr->prio)) &&
+	    entity_eligible(cfs_rq_of(pse), pse) &&
+	    (s64)(se->deadline - pse->deadline) >= 0) {
+		if (!next_buddy_marked)
+			set_next_buddy(pse);
+		goto preempt;
+	}
 
 	if (entity_eligible(cfs_rq_of(pse), pse) &&
 	    (s64)(se->deadline - pse->deadline) >
