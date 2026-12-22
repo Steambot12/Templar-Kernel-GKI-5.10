@@ -841,8 +841,7 @@ struct pci_error_handlers {
 	/* Device driver may resume normal operations */
 	void (*resume)(struct pci_dev *dev);
 
-	/* Allow device driver to record more details of a correctable error */
-	ANDROID_KABI_USE(1, void (*cor_error_detected)(struct pci_dev *dev));
+	ANDROID_KABI_RESERVE(1);
 };
 
 
