@@ -82,13 +82,13 @@ static int find_deepest_state(struct cpuidle_driver *drv,
 			      bool s2idle)
 {
 	u64 latency_req = 0;
-	int i, ret = 0;
+	int i, ret = -EBUSY;
 
-	for (i = 1; i < drv->state_count; i++) {
+	for (i = 0; i < drv->state_count; i++) {
 		struct cpuidle_state *s = &drv->states[i];
 
 		if (dev->states_usage[i].disable ||
-		    s->exit_latency_ns <= latency_req ||
+		    (ret >= 0 && s->exit_latency_ns <= latency_req) ||
 		    s->exit_latency_ns > max_latency_ns ||
 		    (s->flags & forbidden_flags) ||
 		    (s2idle && !s->enter_s2idle))
@@ -212,8 +212,8 @@ int cpuidle_enter_state(struct cpuidle_device *dev, struct cpuidle_driver *drv,
 	 * broadcast must be assigned after the vendor hook.
 	 */
 	trace_android_vh_cpu_idle_enter(&index, dev);
-	if (index < 0)
-		return index;
+	if (index < 0 || index >= drv->state_count)
+		return index < 0 ? index : -EINVAL;
 
 	target_state = &drv->states[index];
 	broadcast = !!(target_state->flags & CPUIDLE_FLAG_TIMER_STOP);
@@ -279,6 +279,8 @@ int cpuidle_enter_state(struct cpuidle_device *dev, struct cpuidle_driver *drv,
 		 * but that results in multiple copies of same code.
 		 */
 		diff = ktime_sub(time_end, time_start);
+		if (diff < 0)
+			diff = 0;
 
 		dev->last_residency_ns = diff;
 		dev->states_usage[entered_state].time_ns += diff;

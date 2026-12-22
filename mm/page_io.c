@@ -24,7 +24,9 @@
 #include <linux/blkdev.h>
 #include <linux/psi.h>
 #include <linux/uio.h>
+#include <linux/cpumask.h>
 #include <linux/sched/task.h>
+#include <linux/sched/topology.h>
 #include <trace/hooks/mm.h>
 
 extern struct kcompress_t kcompress_data[MAX_NUMNODES];
@@ -262,12 +264,42 @@ out:
 	return ret;
 }
 
+static bool kcompressd_pin_efficiency(void)
+{
+	cpumask_t mask;
+	unsigned long min_cap = ULONG_MAX, max_cap = 0;
+	int cpu;
+
+	cpumask_clear(&mask);
+	for_each_online_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		if (cap < min_cap)
+			min_cap = cap;
+		if (cap > max_cap)
+			max_cap = cap;
+	}
+	if (min_cap >= max_cap)
+		return false;
+
+	for_each_online_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) == min_cap)
+			cpumask_set_cpu(cpu, &mask);
+	}
+	if (cpumask_empty(&mask))
+		return false;
+
+	return set_cpus_allowed_ptr(current, &mask) == 0;
+}
+
 int kcompressd(void *p)
 {
 	pg_data_t *pgdat = (pg_data_t *)p;
 	int node_id = pgdat->node_id;
 	struct page *page;
 	unsigned int batch = 0;
+	unsigned int pin_tries = 0;
+	bool pinned = false;
 	struct writeback_control wbc = {
 		.sync_mode = WB_SYNC_NONE,
 		.nr_to_write = SWAP_CLUSTER_MAX,
@@ -289,11 +321,17 @@ int kcompressd(void *p)
 	 * trying to free the first piece of memory in the first place).
 	 */
 	current->flags |= PF_MEMALLOC | PF_KSWAPD;
+	set_user_nice(current, 5);
 
 	while (!kthread_should_stop()) {
 		wait_event_interruptible(kcompress_data[node_id].kcompressd_wait,
 				!kfifo_is_empty(&kcompress_data[node_id].kcompress_fifo) ||
 				kthread_should_stop());
+
+		if (unlikely(!pinned && pin_tries < 8)) {
+			pinned = kcompressd_pin_efficiency();
+			pin_tries++;
+		}
 
 		batch = 0;
 		while (kfifo_out(&kcompress_data[node_id].kcompress_fifo, &page, sizeof(page))) {
