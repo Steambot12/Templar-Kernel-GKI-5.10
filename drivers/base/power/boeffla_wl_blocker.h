@@ -32,9 +32,10 @@
  * btsdio_wl   : QCOM/MTK BT controller idle poll (BT stays paired)
  */
 #define LIST_WL_DEFAULT \
-	"DIAG_WS;" \
-	"a600000.ssusb;998000.qcom,qup_uart;894000.qcom,qup_uart;hal_bluetooth_lock;bluetooth_timer;" \
-	"btsdio_wl;" \
+	"DIAG_WS;diag_ws;diag_mdlog;" \
+	"qcom_cnss_diag;cnss_diag;wlan_logging_pkt_wake;wlan_extscan_wl;wlan_pno_wl;" \
+	"mtk_mdlogger;mdlogger_wakelock;" \
+	"btsdio_wl;bluetooth_timer;" \
 	"qcom_vad_wakelock;qcom-vad;" \
 	"mi_connect;mi_link;MiSmartHub;MiShare;AnalyticsCore;CloudService;FindDevice"
 /*
