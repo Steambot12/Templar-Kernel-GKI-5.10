@@ -239,11 +239,11 @@ config CPU_FREQ_GOV_VORPAL
 	select CPU_FREQ_GOV_ATTR_SET
 	select IRQ_WORK
 	help
-	  Vorpal CPUFreq Governor v2.4 (GKI 5.10).
-	  Schedutil-derived governor with dual-profile gaming/daily modes,
-	  tri-cluster awareness, multi-core concurrency headroom, adaptive
-	  UI/tap pacing, and proactive thermal headroom control driven by
-	  CONFIG_CPU_FREQ_THERMAL.
+	  Vorpal CPUFreq Governor v2.5 (GKI 5.10).
+	  Single-controller Q10 fixed-point governor with dual-profile
+	  gaming/daily modes, V^2*f sweet-spot gaming cap with benchmark
+	  auto-unlock, smooth 44 C anti-windup thermal PI plateau, fresh
+	  touch animation-start nudge, and energy-aware daily OPP rounding.
 	  If in doubt, say Y.
 
 comment "CPU frequency scaling drivers"
