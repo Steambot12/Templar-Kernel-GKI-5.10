@@ -85,21 +85,21 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 #define VP_D_IDLE_EVAL_US		16000
 #define VP_D_BIG_IDLE_EVAL_US		40000
 #define VP_D_LIGHT_EVAL_US		4000
-#define VP_D_TOUCH_MS			160
+#define VP_D_TOUCH_MS			360
 
-#define VP_D_LITTLE_TOUCH_FLOOR_PCT	28
-#define VP_D_BIG_TOUCH_FLOOR_PCT	22
-#define VP_D_LITTLE_CAP_PCT		68
+#define VP_D_LITTLE_TOUCH_FLOOR_PCT	40
+#define VP_D_BIG_TOUCH_FLOOR_PCT	38
+#define VP_D_LITTLE_CAP_PCT		76
 #define VP_D_LITTLE_IDLE_CAP_PCT	56
-#define VP_D_BIG_CAP_PCT		76
+#define VP_D_BIG_CAP_PCT		84
 #define VP_D_BIG_IDLE_CAP_PCT		56
-#define VP_D_PRIME_CAP_PCT		62
+#define VP_D_PRIME_CAP_PCT		72
 #define VP_D_PRIME_IDLE_CAP_PCT		46
 
 #define VP_D_BURST_UTIL_PCT		82
 #define VP_D_BURST_EVALS		3
 #define VP_D_ENERGY_UNDER_PCT		6
-#define VP_D_ENERGY_TOUCH_UNDER_PCT	3
+#define VP_D_ENERGY_TOUCH_UNDER_PCT	0
 
 #define VP_D_PARK_ENTER_EVALS		4
 #define VP_D_LITTLE_PARK_PCT		10
@@ -109,9 +109,9 @@ extern unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 
 /* ---------- Gaming profile (gaming_mode=1) ---------- */
 #define VP_G_RATE_US			1000
-#define VP_G_DOWN_US			16000
-#define VP_G_MIN_SAMPLE_US		20000
-#define VP_G_TOUCH_MS			160
+#define VP_G_DOWN_US			24000
+#define VP_G_MIN_SAMPLE_US		28000
+#define VP_G_TOUCH_MS			200
 
 /*
  * Smart V^2*f headroom:
@@ -995,6 +995,11 @@ static unsigned int vp_target_freq(struct vp_policy *p, unsigned long util,
 			    (p->next_freq - freq) * 100U <
 			    p->next_freq * VP_G_CRUISE_DEADBAND_PCT)
 				freq = p->next_freq;
+		} else if (freq < p->next_freq && p->next_freq <= eff_cap &&
+			   (p->next_freq - freq) * 100U <
+			   p->next_freq * VP_G_CRUISE_DEADBAND_PCT) {
+			/* Keep Little game/audio/input cores steady too */
+			freq = p->next_freq;
 		}
 
 		freq = clamp(freq, fmin, eff_cap);
@@ -1040,8 +1045,13 @@ static unsigned int vp_target_freq(struct vp_policy *p, unsigned long util,
 
 		freq = min(freq, min(vp_pct(fmax, cap_pct), fceil));
 
-		/* Gentle UI touch nudge on Little/Big only */
-		if (touch && !p->is_prime && raw_pct >= 12U) {
+		/* Smooth UI touch / app-launch nudge on Little/Big (MTK + QCOM) */
+		if (vp_press_active(now, 120U) && !p->is_prime && raw_pct >= 6U) {
+			unsigned int fl = min(vp_pct(fmax, p->is_little ? 48U : 46U),
+					      fceil);
+			if (freq < fl)
+				freq = fl;
+		} else if (touch && !p->is_prime && raw_pct >= 10U) {
 			unsigned int fl = min(vp_pct(fmax, p->is_little ?
 						     VP_D_LITTLE_TOUCH_FLOOR_PCT :
 						     VP_D_BIG_TOUCH_FLOOR_PCT),
@@ -1056,8 +1066,8 @@ static unsigned int vp_target_freq(struct vp_policy *p, unsigned long util,
 
 		p->pending_raw_freq = freq;
 
-		/* Energy-aware OPP rounding: pick lower OPP when within 3-6% */
-		if (pol->freq_table && p->burst_cnt < VP_D_BURST_EVALS &&
+		/* Energy-aware OPP rounding only when untouched (0% lag on touch) */
+		if (pol->freq_table && !touch && p->burst_cnt < VP_D_BURST_EVALS &&
 		    freq >= vp_pct(fceil, 15U)) {
 			int ih = cpufreq_frequency_table_target(pol, freq, CPUFREQ_RELATION_H);
 			int il = cpufreq_frequency_table_target(pol, freq, CPUFREQ_RELATION_L);
