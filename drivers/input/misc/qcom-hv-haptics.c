@@ -2316,7 +2316,7 @@ static int haptics_init_custom_effect(struct haptics_chip *chip)
 #elif defined(CONFIG_TARGET_PRODUCT_MAYFLY)
 	chip->custom_effect->vmax_mv = 9100;
 #elif defined(CONFIG_TARGET_PRODUCT_MARBLE)
-	chip->custom_effect->vmax_mv = 9100;
+	chip->custom_effect->vmax_mv = 9500;
 #elif defined(CONFIG_TARGET_PRODUCT_GARNET)
 	chip->custom_effect->vmax_mv = 9200;
 #elif defined(CONFIG_TARGET_PRODUCT_YUDI)
