@@ -287,8 +287,11 @@ static int alarmtimer_suspend(struct device *dev)
 	if (min == 0)
 		return 0;
 
-	if (ktime_to_ns(min) < 2 * NSEC_PER_SEC) {
-		pm_wakeup_event(dev, ktime_to_ms(min) + 10);
+	if (ktime_to_ns(min) < NSEC_PER_SEC) {
+		unsigned int hold_ms = clamp_t(unsigned int,
+					       ktime_to_ms(min) + 50,
+					       100, MSEC_PER_SEC);
+		pm_wakeup_event(dev, hold_ms);
 		return -EBUSY;
 	}
 
@@ -303,7 +306,7 @@ static int alarmtimer_suspend(struct device *dev)
 	/* Set alarm, if in the past reject suspend briefly to handle */
 	ret = rtc_timer_start(rtc, &rtctimer, now, 0);
 	if (ret < 0)
-		pm_wakeup_event(dev, MSEC_PER_SEC);
+		pm_wakeup_event(dev, MSEC_PER_SEC / 2);
 	return ret;
 }
 
