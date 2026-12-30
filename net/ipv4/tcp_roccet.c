@@ -141,8 +141,8 @@ struct roccettcp {
 };
 
 /* Parameters that are specific to the ROCCET-Algorithm */
-static uint sr_rtt_upper_bound __read_mostly = 100;
-static int ack_rate_diff_ss __read_mostly = 10;
+static uint sr_rtt_upper_bound __read_mostly = 80;
+static int ack_rate_diff_ss __read_mostly = 8;
 
 module_param(sr_rtt_upper_bound, uint, 0644);
 MODULE_PARM_DESC(sr_rtt_upper_bound, "ROCCET's upper bound for srRTT.");
