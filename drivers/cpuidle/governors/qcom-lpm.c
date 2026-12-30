@@ -589,6 +589,7 @@ static int lpm_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	ktime_t delta_tick;
 	u64 reason = 0;
 	uint64_t duration_ns, htime = 0;
+	s64 sleep_ns;
 	int i = 0;
 
 	if (!cpu_gov)
@@ -598,7 +599,10 @@ static int lpm_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 	cpu_gov->predicted = 0;
 	cpu_gov->predict_started = false;
 	cpu_gov->now = ktime_get();
-	duration_ns = tick_nohz_get_sleep_length(&delta_tick);
+	sleep_ns = ktime_to_ns(tick_nohz_get_sleep_length(&delta_tick));
+	if (sleep_ns <= 0)
+		sleep_ns = S64_MAX;
+	duration_ns = (uint64_t)sleep_ns;
 	update_cpu_history(cpu_gov);
 
 	if (lpm_disallowed(duration_ns, dev->cpu))

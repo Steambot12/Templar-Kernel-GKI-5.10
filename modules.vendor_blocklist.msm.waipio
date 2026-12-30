@@ -65,3 +65,5 @@ blocklist rcutorture
 blocklist mmrm_test_module
 blocklist q5drv_linux
 blocklist limits_stat
+blocklist asix
+blocklist ax88179_178a
