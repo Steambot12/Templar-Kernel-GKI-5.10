@@ -80,7 +80,7 @@ CONFIG_SETEND_EMULATION=y
 CONFIG_RANDOMIZE_BASE=y
 # CONFIG_RANDOMIZE_MODULE_REGION_FULL is not set
 # CONFIG_STACKPROTECTOR_PER_TASK is not set
-CONFIG_CMDLINE="kasan=off stack_depot_disable=on kasan.stacktrace=off kvm-arm.mode=none cgroup.memory=nokmem noirqdebug audit=0 loglevel=3 rcu_nocbs=0-3 timer_migration=1 nohz=on transparent_hugepage=madvise workqueue.power_efficient=1"
+CONFIG_CMDLINE="kasan=off stack_depot_disable=on kasan.stacktrace=off kvm-arm.mode=none cgroup_disable=pressure cgroup.memory=nokmem noirqdebug audit=0 loglevel=3 schedstats=disable rcu_nocbs=0-3 timer_migration=1 nohz=on transparent_hugepage=madvise workqueue.power_efficient=1 cpuidle.governor=aegis"
 CONFIG_CMDLINE_EXTEND=y
 # CONFIG_DMI is not set
 CONFIG_HIBERNATION=y
@@ -146,9 +146,9 @@ CONFIG_MEMORY_HOTREMOVE=y
 CONFIG_DEFAULT_MMAP_MIN_ADDR=32768
 CONFIG_TRANSPARENT_HUGEPAGE=y
 CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
-CONFIG_ANON_MIN_RATIO=3
+CONFIG_ANON_MIN_RATIO=0
 CONFIG_CLEAN_LOW_RATIO=0
-CONFIG_CLEAN_MIN_RATIO=2
+CONFIG_CLEAN_MIN_RATIO=0
 CONFIG_CLEANCACHE=y
 CONFIG_CMA=y
 CONFIG_CMA_DEBUGFS=y
@@ -418,7 +418,7 @@ CONFIG_JOYSTICK_XPAD=y
 CONFIG_JOYSTICK_XPAD_FF=y
 CONFIG_JOYSTICK_XPAD_LEDS=y
 CONFIG_INPUT_TOUCHSCREEN=y
-CONFIG_TOUCHSCREEN_GOODIX=y
+# CONFIG_TOUCHSCREEN_GOODIX is not set
 CONFIG_INPUT_MISC=y
 CONFIG_INPUT_UINPUT=y
 # CONFIG_VT is not set
