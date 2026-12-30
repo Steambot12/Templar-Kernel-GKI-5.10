@@ -42,6 +42,7 @@
 #include <linux/sysfs.h>
 #include <linux/device.h>
 #include <linux/miscdevice.h>
+#include <linux/mutex.h>
 #include <linux/printk.h>
 #include "boeffla_wl_blocker.h"
 
@@ -62,17 +63,19 @@ extern bool wl_blocker_debug;
 // internal functions
 /*****************************************/
 
+static DEFINE_MUTEX(wl_blocker_write_lock);
+
 static void build_search_string(const char *list1, const char *list2)
 {
-	/* Rebuilt in place, unlocked: a concurrent reader can match against a
-	 * mixed old/new string for one scnprintf(), but never reads out of
-	 * bounds. Not worth a lock in the wakeup path. */
+	/* Serialize sysfs writers only; keep the wakeup hot path lockless
+	 * (zero deadlock risk) and publish the active flag after writing. */
 	scnprintf(list_wl_search, LENGTH_LIST_WL_SEARCH, ";%s;%s;", list1, list2);
+	smp_wmb();
 
 	/* Either list non-empty. The old strlen(search) > 5 test measured the
 	 * delimiter-wrapped string, so a short entry (";a;;") left the blocker
 	 * off and the write silently did nothing. */
-	wl_blocker_active = list1[0] || list2[0];
+	WRITE_ONCE(wl_blocker_active, list1[0] || list2[0]);
 }
 
 
@@ -100,9 +103,11 @@ static ssize_t wakelock_blocker_store(struct device * dev, struct device_attribu
 		return -EINVAL;
 
 	// store user configured wakelock list and rebuild search string
+	mutex_lock(&wl_blocker_write_lock);
 	memcpy(list_wl, buf, len);
 	list_wl[len] = '\0';
 	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_write_lock);
 
 	return n;
 }
@@ -128,9 +133,11 @@ static ssize_t wakelock_blocker_default_store(struct device * dev, struct device
 		return -EINVAL;
 
 	// store default, predefined wakelock list and rebuild search string
+	mutex_lock(&wl_blocker_write_lock);
 	memcpy(list_wl_default, buf, len);
 	list_wl_default[len] = '\0';
 	build_search_string(list_wl_default, list_wl);
+	mutex_unlock(&wl_blocker_write_lock);
 
 	return n;
 }

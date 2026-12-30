@@ -630,8 +630,10 @@ static bool wl_blocker_listed(struct wakeup_source *ws)
 	char needle[128];
 	int length;
 
-	if (!ws || !wl_blocker_active)
+	if (!ws || !ws->name || !READ_ONCE(wl_blocker_active))
 		return false;
+
+	smp_rmb();
 
 	/* Whole ';'-delimited token. The search string is delimited at both
 	 * ends, so ";name;" matches the first and last entry too. A bare
