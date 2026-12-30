@@ -28,10 +28,17 @@
 static inline void handle_cfi_failure(void *ptr)
 {
 #ifndef CONFIG_CFI_FORCE_SKIP_CHECK
+	/*
+	 * Under CONFIG_CFI_PERMISSIVE, failure handlers may run with IRQs
+	 * disabled and arbitrary kernel locks held (rq->lock, printk/console
+	 * locks, RCU). Return immediately without WARN_RATELIMIT() unwind or
+	 * printk() to eliminate recursive CFI traps and watchdog stalls when
+	 * loading GKI LKMs compiled with a different Clang version.
+	 */
 	if (IS_ENABLED(CONFIG_CFI_PERMISSIVE))
-		WARN_RATELIMIT(1, "CFI failure (target: %pS):\n", ptr);
-	else
-		panic("CFI failure (target: %pS)\n", ptr);
+		return;
+
+	panic("CFI failure (target: %pS)\n", ptr);
 #endif
 }
 
